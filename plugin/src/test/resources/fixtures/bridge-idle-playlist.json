@@ -1,0 +1,10 @@
+{
+  "enabled": true,
+  "shuffle": false,
+  "name": "插件桥接集成测试兜底歌单",
+  "tracks": [
+    { "source": "test", "trackId": "idle-1", "title": "Idle One", "artists": ["Radio"], "durationMs": 600000 },
+    { "source": "test", "trackId": "idle-2", "title": "Idle Two", "artists": ["Radio"], "durationMs": 600000 },
+    { "source": "test", "trackId": "idle-3", "title": "Idle Three", "artists": ["Radio"], "durationMs": 600000 }
+  ]
+}

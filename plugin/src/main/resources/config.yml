@@ -1,0 +1,30 @@
+# YuiSync 独立同步服务连接配置
+sync-server:
+  # 推送给客户端的公网地址，必须为 https://，本地测试允许 http://127.0.0.1 或 http://localhost
+  public-url: ""
+  # 插件连接同步服用的内部地址（留空则复用 public-url）
+  internal-url: ""
+  # 与同步服 YUISYNC_BRIDGE_TOKEN 一致；留空仅启用进服推地址，不连桥接
+  bridge-token: ""
+  auto-push-server-url: true
+
+# 官方频道与分享播报
+broadcast:
+  enabled: true
+  # 默认只播报玩家点的歌，不刷屏兜底电台歌
+  include-idle-tracks: false
+  # 官方频道切歌播报最小间隔（秒）
+  channel-cooldown-seconds: 10
+  # 玩家分享房间的冷却（秒）
+  share-cooldown-seconds: 30
+
+client:
+  # 未装客户端的玩家点击「前往下载」打开的页面
+  download-url: "https://github.com"
+
+placeholders:
+  # 未听歌时显示的文本
+  empty-text: ""
+
+# MiniMessage 文案覆盖（留空使用内置默认）
+messages: {}

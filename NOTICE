@@ -1,0 +1,8 @@
+YuiSync
+Copyright 2026 Chryui
+
+This product includes software developed by Chryui and contributors.
+
+Third-party libraries bundled in client Mod JAR:
+- javamp3 (https://github.com/delthas/JavaMP3) - MIT License
+- ZXing core (https://github.com/zxing/zxing) - Apache License 2.0

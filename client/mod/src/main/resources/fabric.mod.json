@@ -1,0 +1,19 @@
+{
+  "schemaVersion": 1,
+  "id": "yuisync",
+  "version": "${version}",
+  "name": "YuiSync",
+  "description": "和朋友一起听歌：跨服同步的游戏内音乐房间",
+  "authors": ["Chryui"],
+  "license": "All-Rights-Reserved",
+  "environment": "client",
+  "entrypoints": {
+    "client": ["cn.zenoxs.yuisync.mod.YuiSyncMod"]
+  },
+  "depends": {
+    "fabricloader": ">=${loader}",
+    "minecraft": "${mc}",
+    "fabric-api": "*",
+    "java": ">=${target}"
+  }
+}

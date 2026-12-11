@@ -1,0 +1,29 @@
+services:
+  yuisync:
+    build: .
+    image: yuisync-server:local
+    container_name: yuisync-server
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      HOST: 0.0.0.0
+      PORT: 8787
+      YUISYNC_DB_PATH: /data/yuisync.db
+      # 常驻官方频道（服务器公共电台）：在 .env 里设 YUISYNC_CHANNEL_ENABLED=true 启用，其余项见 .env.example。
+      # 启用兜底歌单时取消下一行注释，并同时取消 volumes 里歌单挂载的注释。
+      # YUISYNC_CHANNEL_IDLE_PLAYLIST_PATH: /config/idle-playlist.json
+    # 默认只发布到本机回环：公网部署请在前面放 HTTPS/WSS 反向代理（并设 YUISYNC_TRUST_PROXY=true）；
+    # 阶段三局域网双机联调可设 YUISYNC_BIND=0.0.0.0。
+    ports:
+      - "${YUISYNC_BIND:-127.0.0.1}:${YUISYNC_PUBLISH_PORT:-8787}:8787"
+    volumes:
+      - yuisync-data:/data
+      # 空闲兜底歌单（YuiSync 原生格式或旧 mpsync-idle.json 均可直接用）：
+      # 先 `cp idle-playlist.example.json idle-playlist.json` 并替换为自己的曲目，再取消注释。
+      # 文件不存在时不要启用这一行（Docker 会在宿主机上创建同名空目录）。
+      # - ./idle-playlist.json:/config/idle-playlist.json:ro
+
+volumes:
+  yuisync-data:

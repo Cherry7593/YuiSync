@@ -1,0 +1,84 @@
+package cn.zenoxs.yuisync.core.room;
+
+import cn.zenoxs.yuisync.core.Messages;
+import cn.zenoxs.yuisync.core.model.PlaybackHealth;
+import cn.zenoxs.yuisync.core.model.PlaybackStatus;
+import cn.zenoxs.yuisync.core.model.TrackRef;
+import cn.zenoxs.yuisync.core.sync.SyncException;
+
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Consumer;
+
+/**
+ * 统一房间契约：私人房间（{@link LocalRoomTransport}）与在线房间（{@link OnlineRoomTransport}）共用同一套操作与快照模型，
+ * 只有同步适配层不同。快照通过 sink 推送，{@code null} 表示已不在任何房间。
+ */
+public interface RoomTransport {
+    boolean online();
+
+    /** 该房间时间轴所用的「服务端时间」估计（本地房间即本机时间）。 */
+    double serverNowMs();
+
+    RoomSnapshot snapshot();
+
+    void setSink(Consumer<RoomSnapshot> sink);
+
+    /** @param visibility {@code FRIENDS}（默认，仅好友 / 受邀可入）或 {@code PUBLIC}；null 用服务端默认 */
+    CompletableFuture<RoomSnapshot> create(String name, String visibility, InitialState initial);
+
+    CompletableFuture<RoomSnapshot> join(String roomCode);
+
+    /** 按 roomId 加入（接受邀请时使用）。 */
+    CompletableFuture<RoomSnapshot> joinById(String roomId);
+
+    CompletableFuture<Void> leave();
+
+    CompletableFuture<Void> queueAdd(TrackRef track);
+
+    /**
+     * 原子批量入队（按顺序）：队列剩余容量不足时只加入前若干首，其余计入 {@link BatchAddResult#skippedCount()}；
+     * 队列已满以 {@code SyncException("QUEUE_FULL")} 失败。受每人待播上限截断时结果带
+     * {@link BatchAddResult#limitReason()}；个人额度为 0 以 {@code SyncException("MEMBER_QUEUE_LIMIT")} 失败。房间空闲时自动起播第一首。
+     */
+    default CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks) {
+        return queueAddBatch(tracks, null);
+    }
+
+    /**
+     * @param expectedRoomId 非 null 时只往该房间加：房间已变化（切房 / 退房）则以 {@code SyncException("STALE_STATE")} 失败，
+     *                       绝不把歌投进别的房间
+     */
+    CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId);
+
+    CompletableFuture<Void> queueRemove(String itemId);
+
+    CompletableFuture<Void> play();
+
+    CompletableFuture<Void> pause();
+
+    CompletableFuture<Void> seek(long positionMs);
+
+    CompletableFuture<Void> skip();
+
+    /**
+     * 乐观并发切歌：已不在 {@code expectedRoomId} 房间，或时间轴 {@code stateVersion} 已变化（别人先切了歌 / 暂停了）时
+     * 以 STALE_STATE 失败，不会多跳一首。
+     */
+    CompletableFuture<Void> skip(String expectedRoomId, long expectedStateVersion);
+
+    /** 投票切当前曲目（{@code PLAYBACK_VOTE_SKIP}，payload 为 {}）。仅在线房间支持，其余一律失败。 */
+    default CompletableFuture<VoteSkipResult> voteSkip() {
+        return CompletableFuture.failedFuture(new SyncException("NOT_IN_ROOM", Messages.NOT_IN_ONLINE_ROOM));
+    }
+
+    /** 仅状态变化时上报。 */
+    void reportHealth(PlaybackHealth health);
+
+    /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列。 */
+    record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue) {
+        public InitialState {
+            queue = queue == null ? List.of() : List.copyOf(queue);
+        }
+    }
+}

@@ -1,0 +1,276 @@
+package cn.zenoxs.yuisync.core.room;
+
+import cn.zenoxs.yuisync.core.model.PlaybackHealth;
+import cn.zenoxs.yuisync.core.model.PlaybackStatus;
+import cn.zenoxs.yuisync.core.model.PlaybackTimeline;
+import cn.zenoxs.yuisync.core.model.QueueItem;
+import cn.zenoxs.yuisync.core.model.RoomMember;
+import cn.zenoxs.yuisync.core.model.TrackRef;
+import cn.zenoxs.yuisync.core.sync.SyncException;
+import cn.zenoxs.yuisync.core.sync.TimeSource;
+
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+
+/**
+ * 本地私人房间：与服务端 Room 相同的队列 / 时间轴语义，但完全在本机运行，同步服离线时照常可用。
+ * 时间轴使用本机时钟作为「服务端时间」。线程安全。
+ */
+public final class LocalRoomTransport implements RoomTransport {
+    public static final String LOCAL_ROOM_ID = "local";
+    /** 待播队列上限（与同步服默认 maxQueueLength 一致）。 */
+    public static final int MAX_QUEUE = 100;
+
+    private final TimeSource time;
+    private final ScheduledExecutorService timers;
+    private final String selfName;
+    private final List<QueueItem> queue = new ArrayList<>();
+    private long queueVersion;
+    private PlaybackTimeline timeline;
+    private long itemSeq;
+    private ScheduledFuture<?> advanceTimer;
+    private volatile RoomSnapshot snapshot;
+    private volatile Consumer<RoomSnapshot> sink = s -> {
+    };
+
+    public LocalRoomTransport(TimeSource time, ScheduledExecutorService timers, String selfName) {
+        this.time = time;
+        this.timers = timers;
+        this.selfName = selfName;
+        this.timeline = PlaybackTimeline.stopped(0, now());
+        this.snapshot = build();
+    }
+
+    private long now() {
+        return (long) time.nowMs();
+    }
+
+    @Override
+    public boolean online() {
+        return false;
+    }
+
+    @Override
+    public double serverNowMs() {
+        return time.nowMs();
+    }
+
+    @Override
+    public RoomSnapshot snapshot() {
+        return snapshot;
+    }
+
+    @Override
+    public void setSink(Consumer<RoomSnapshot> sink) {
+        this.sink = sink;
+    }
+
+    private RoomSnapshot build() {
+        RoomMember self = new RoomMember("local", selfName, true, "READY", "ONLINE", 0);
+        return new RoomSnapshot(LOCAL_ROOM_ID, "", "私人房间", true, "local", List.of(self), queue, queueVersion, timeline);
+    }
+
+    private void publish() {
+        RoomSnapshot s = build();
+        snapshot = s;
+        sink.accept(s);
+    }
+
+    private QueueItem makeItem(TrackRef t) {
+        itemSeq++;
+        return new QueueItem("l_" + itemSeq, t, "local", selfName, now());
+    }
+
+    private void setTimeline(PlaybackStatus status, QueueItem item, long pos) {
+        long p = item == null ? 0 : Math.max(0, Math.min(pos, item.track().durationMs()));
+        timeline = new PlaybackTimeline(timeline.stateVersion() + 1, item == null ? PlaybackStatus.STOPPED : status,
+                item, now(), p);
+        scheduleAdvance();
+    }
+
+    private void scheduleAdvance() {
+        if (advanceTimer != null) advanceTimer.cancel(false);
+        advanceTimer = null;
+        if (!timeline.playing()) return;
+        long remaining = (long) Math.ceil(timeline.currentItem().track().durationMs() - timeline.positionAt(time.nowMs()));
+        long version = timeline.stateVersion();
+        advanceTimer = timers.schedule(() -> {
+            synchronized (this) {
+                if (timeline.stateVersion() != version) return;
+                advance();
+                publish();
+            }
+        }, Math.max(0, remaining), TimeUnit.MILLISECONDS);
+    }
+
+    private void advance() {
+        if (queue.isEmpty()) {
+            setTimeline(PlaybackStatus.STOPPED, null, 0);
+            return;
+        }
+        QueueItem next = queue.remove(0);
+        queueVersion++;
+        setTimeline(PlaybackStatus.PLAYING, next, 0);
+    }
+
+    /** 用已有状态初始化（在线房间失联时降级保留当前曲目、进度与队列）。 */
+    public synchronized void seed(InitialState init) {
+        queue.clear();
+        for (TrackRef t : init.queue()) queue.add(makeItem(t));
+        queueVersion++;
+        if (init.currentTrack() != null) {
+            setTimeline(init.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING,
+                    makeItem(init.currentTrack()), init.positionMs());
+        } else {
+            setTimeline(PlaybackStatus.STOPPED, null, 0);
+        }
+        publish();
+    }
+
+    /** 导出当前状态，供升级为在线房间。没有曲目时返回 null。 */
+    public synchronized InitialState exportInitial() {
+        if (timeline.currentItem() == null && queue.isEmpty()) return null;
+        List<TrackRef> q = queue.stream().map(QueueItem::track).toList();
+        TrackRef cur = timeline.currentItem() == null ? null : timeline.currentItem().track();
+        return new InitialState(cur, (long) timeline.positionAt(time.nowMs()),
+                timeline.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING, q);
+    }
+
+    /** 清空为闲置私人房间（不推送）。 */
+    public synchronized void reset() {
+        queue.clear();
+        queueVersion++;
+        setTimeline(PlaybackStatus.STOPPED, null, 0);
+        snapshot = build();
+    }
+
+    private static <T> CompletableFuture<T> done(T v) {
+        return CompletableFuture.completedFuture(v);
+    }
+
+    @Override
+    public CompletableFuture<RoomSnapshot> create(String name, String visibility, InitialState initial) {
+        return CompletableFuture.failedFuture(new SyncException("OFFLINE", "未连接同步服，无法创建在线房间"));
+    }
+
+    @Override
+    public CompletableFuture<RoomSnapshot> join(String roomCode) {
+        return CompletableFuture.failedFuture(new SyncException("OFFLINE", "未连接同步服，无法加入房间"));
+    }
+
+    @Override
+    public CompletableFuture<RoomSnapshot> joinById(String roomId) {
+        return join(roomId);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> leave() {
+        reset();
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> queueAdd(TrackRef track) {
+        if (queue.size() >= MAX_QUEUE) return CompletableFuture.failedFuture(new SyncException("QUEUE_FULL", "队列已满"));
+        queue.add(makeItem(track));
+        queueVersion++;
+        if (timeline.currentItem() == null) advance();
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId) {
+        if (expectedRoomId != null && !LOCAL_ROOM_ID.equals(expectedRoomId)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"));
+        }
+        if (tracks == null || tracks.isEmpty() || tracks.size() > MAX_QUEUE) {
+            return CompletableFuture.failedFuture(new SyncException("INVALID_PAYLOAD", "批量点歌需要 1.." + MAX_QUEUE + " 首"));
+        }
+        int available = MAX_QUEUE - queue.size();
+        if (available <= 0) return CompletableFuture.failedFuture(new SyncException("QUEUE_FULL", "队列已满"));
+        int take = Math.min(tracks.size(), available);
+        for (int i = 0; i < take; i++) queue.add(makeItem(tracks.get(i)));
+        // 整批（含空闲起播）只递增一次 queueVersion，与服务端 Room.enqueueAll 一致。
+        queueVersion++;
+        if (timeline.currentItem() == null) setTimeline(PlaybackStatus.PLAYING, queue.remove(0), 0);
+        publish();
+        return done(new BatchAddResult(take, tracks.size() - take));
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> queueRemove(String itemId) {
+        QueueItem cur = timeline.currentItem();
+        if (cur != null && cur.itemId().equals(itemId)) {
+            advance();
+        } else if (queue.removeIf(q -> q.itemId().equals(itemId))) {
+            queueVersion++;
+        } else {
+            return CompletableFuture.failedFuture(new SyncException("ITEM_NOT_FOUND", "队列中没有该歌曲"));
+        }
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> play() {
+        if (timeline.status() == PlaybackStatus.PLAYING) return done(null);
+        if (timeline.status() == PlaybackStatus.PAUSED && timeline.currentItem() != null) {
+            setTimeline(PlaybackStatus.PLAYING, timeline.currentItem(), timeline.anchorPositionMs());
+        } else if (!queue.isEmpty()) {
+            advance();
+        } else {
+            return CompletableFuture.failedFuture(new SyncException("NOTHING_TO_PLAY", "没有可播放的歌曲"));
+        }
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> pause() {
+        if (timeline.playing()) {
+            setTimeline(PlaybackStatus.PAUSED, timeline.currentItem(), (long) timeline.positionAt(time.nowMs()));
+            publish();
+        }
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> seek(long positionMs) {
+        QueueItem cur = timeline.currentItem();
+        if (cur == null) return CompletableFuture.failedFuture(new SyncException("NOTHING_TO_PLAY", "当前没有歌曲"));
+        if (positionMs < 0 || positionMs > cur.track().durationMs()) {
+            return CompletableFuture.failedFuture(new SyncException("INVALID_PAYLOAD", "进度超出曲目范围"));
+        }
+        setTimeline(timeline.status(), cur, positionMs);
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> skip() {
+        if (timeline.currentItem() == null && queue.isEmpty()) return done(null);
+        advance();
+        publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> skip(String expectedRoomId, long expectedStateVersion) {
+        if (!LOCAL_ROOM_ID.equals(expectedRoomId) || timeline.stateVersion() != expectedStateVersion) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "状态已变化"));
+        }
+        return skip();
+    }
+
+    @Override
+    public void reportHealth(PlaybackHealth health) {
+        // 本地房间无需上报
+    }
+}

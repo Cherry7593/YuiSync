@@ -1,0 +1,22 @@
+# OS / 编辑器
+.DS_Store
+.idea/
+.vscode/
+*.log
+
+# 环境变量（保留示例）
+.env
+.env.*
+!.env.example
+
+# server/
+server/node_modules/
+server/dist/
+server/build-test/
+server/data/
+# 私有兜底歌单（仓库只保留 idle-playlist.example.json）
+server/idle-playlist.json
+server/mpsync-idle.json
+*.db
+*.db-wal
+*.db-shm

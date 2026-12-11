@@ -1,0 +1,29 @@
+{
+  "enabled": true,
+  "shuffle": false,
+  "name": "示例兜底歌单（字段示意，请替换为自己的曲目）",
+  "tracks": [
+    {
+      "source": "netease",
+      "trackId": "100001",
+      "title": "示例曲目 A",
+      "artists": ["示例歌手"],
+      "durationMs": 200000
+    },
+    {
+      "source": "netease",
+      "trackId": "100002",
+      "title": "示例曲目 B",
+      "artists": ["示例歌手 1", "示例歌手 2"],
+      "durationMs": 180000,
+      "coverUrl": "https://p1.music.126.net/example/cover.jpg?param=300y300"
+    },
+    {
+      "source": "netease",
+      "trackId": "100003",
+      "title": "示例曲目 C",
+      "artists": ["示例歌手"],
+      "durationMs": 240000
+    }
+  ]
+}

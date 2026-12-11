@@ -1,0 +1,20 @@
+name: YuiSync
+main: cn.zenoxs.yuisync.plugin.YuiSyncPlugin
+version: '${version}'
+api-version: "26.3"
+folia-supported: true
+softdepend: [PlaceholderAPI]
+authors: [Chryui]
+commands:
+  yuisync:
+    description: 听歌房间与音乐播报
+    usage: /yuisync join <房间ID或房间码> | share | mute
+  yuisyncadmin:
+    description: 管理 YuiSync 官方频道与同步服桥接
+    aliases: [ysa]
+    permission: yuisync.admin
+    usage: /yuisyncadmin <skip|pause|resume|status|reload|version>
+permissions:
+  yuisync.admin:
+    description: 允许管理 YuiSync 频道与桥接配置
+    default: op
