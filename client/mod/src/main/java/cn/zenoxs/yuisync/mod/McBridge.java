@@ -23,7 +23,7 @@ public final class McBridge {
 
     /** 切换界面（null = 回到游戏）。只能在主线程调用。 */
     public static void setScreen(Screen s) {
-        //? if >=26.1 {
+        //? if >=26.2 {
         Minecraft.getInstance().gui.setScreen(s);
         //?} else {
         /*Minecraft.getInstance().setScreen(s);
@@ -31,7 +31,7 @@ public final class McBridge {
     }
 
     public static Screen currentScreen() {
-        //? if >=26.1 {
+        //? if >=26.2 {
         return Minecraft.getInstance().gui.screen();
         //?} else {
         /*return Minecraft.getInstance().screen;
@@ -40,7 +40,7 @@ public final class McBridge {
 
     /** F1 隐藏界面。 */
     public static boolean hudHidden() {
-        //? if >=26.1 {
+        //? if >=26.2 {
         return Minecraft.getInstance().gui.hud.isHidden();
         //?} else {
         /*return Minecraft.getInstance().options.hideGui;

@@ -47,7 +47,7 @@ jobs:
         run: ./gradlew --no-daemon test build
 
   client:
-    name: Fabric Client (1.21.11 & 26.3)
+    name: Fabric Client (1.21.11 / 26.1.2 / 26.2 / 26.3)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

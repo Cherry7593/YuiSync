@@ -26,7 +26,7 @@ rootProject.name = "yuisync-client"
 // 版本中立纯 Java 核心（Java 21 字节码），可脱离 Minecraft 独立测试。
 include("core")
 
-// 极薄 Fabric 适配层：Stonecutter 双版本（26.3 为主开发树）。
+// 极薄 Fabric 适配层：Stonecutter 多版本（1.21.11 / 26.1.2 / 26.2 / 26.3，26.3 为主开发树）。
 include("mod")
 val minecraftVersions = file("gradle/minecraft-targets.tsv").readLines()
     .filter { it.isNotBlank() && !it.startsWith("#") }

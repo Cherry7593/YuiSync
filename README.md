@@ -21,7 +21,7 @@ YuiSync/
 ├── README.md
 ├── LICENSE                   # Apache License 2.0
 ├── NOTICE
-├── client/                   # Fabric 客户端 Mod（Stonecutter 多版本：MC 1.21.11 / 26.3）
+├── client/                   # Fabric 客户端 Mod（Stonecutter 多版本：MC 1.21.11 / 26.1.2 / 26.2 / 26.3）
 ├── server/                   # 独立 TypeScript WebSocket 同步服务端 + Docker
 ├── plugin/                   # 可选 Paper / Folia 26.3 服务端联动插件
 └── docs/                     # 调研、产品设计、架构、协议、ADR 与测试方案
@@ -31,7 +31,7 @@ YuiSync/
 
 ### 玩家（客户端 Mod）
 
-1. 在 [Releases](https://github.com/Cherry7593/YuiSync/releases) 下载对应 Minecraft 版本的 `yuisync-<version>-<mc>.jar`（当前支持 Fabric `1.21.11` 与 `26.3`）。
+1. 在 [Releases](https://github.com/Cherry7593/YuiSync/releases) 下载对应 Minecraft 版本的 `yuisync-<version>-<mc>.jar`（当前支持 Fabric `1.21.11`、`26.1.2`、`26.2` 与 `26.3`）。
 2. 确保已安装 **Fabric API**，将 `.jar` 放入 `.minecraft/mods/` 目录后启动游戏。
 3. 游戏内默认按 **`K`** 打开 YuiSync 界面（可在游戏按键设置中修改）。
 
@@ -51,7 +51,7 @@ cd server && npm ci && npm run typecheck && npm run build && npm test
 # 2. MC 服务端插件
 cd ../plugin && ./gradlew test build
 
-# 3. Fabric 双版本客户端（自动拉起 ../server/dist/index.js 跑端到端同步测试）
+# 3. Fabric 多版本客户端（自动拉起 ../server/dist/index.js 跑端到端同步测试）
 cd ../client && ./gradlew :core:test build
 ```
 

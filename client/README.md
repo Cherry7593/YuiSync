@@ -1,6 +1,6 @@
 # YuiSync 客户端（阶段三 B 同步原型 + 阶段四 A 网易云 / 解码 / 配置 / 社交）
 
-纯 Java、零 Kotlin 前置。Gradle + Stonecutter 同时产出 **Minecraft 1.21.11（Java 21）** 与 **26.3（Java 25，主开发树 `vcsVersion`）** 两个 Fabric Mod。
+纯 Java、零 Kotlin 前置。Gradle + Stonecutter 同时产出 **Minecraft 1.21.11（Java 21）** 与 **26.1.2 / 26.2 / 26.3（Java 25，26.3 为主开发树 `vcsVersion`）** 四个 Fabric Mod。
 协议与模块边界以仓库根 `docs/PROTOCOL.md`、`docs/ARCHITECTURE.md` 与 `server/README.md` 为准。
 
 ## 快速开始
@@ -14,6 +14,8 @@ cd client
 产物：
 
 - `mod/versions/1.21.11/build/libs/yuisync-0.1.4-1.21.11.jar`
+- `mod/versions/26.1.2/build/libs/yuisync-0.1.4-26.1.2.jar`
+- `mod/versions/26.2/build/libs/yuisync-0.1.4-26.2.jar`
 - `mod/versions/26.3/build/libs/yuisync-0.1.4-26.3.jar`
 
 联调测试需要本机 Node 24；`server/dist` 不存在时会自动执行 `npm run build`（无 `node_modules` 时先 `npm ci`）。
