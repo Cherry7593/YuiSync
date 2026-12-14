@@ -72,7 +72,6 @@ public final class SyncBridgeClient implements AutoCloseable {
     private final long reconnectMaxMs;
     private final long pingIntervalMs;
     private final String threadPrefix;
-    private final AtomicInteger threadSeq = new AtomicInteger();
 
     private final Object lock = new Object();
     // ---- 以下字段受 lock 保护 ----
@@ -142,11 +141,11 @@ public final class SyncBridgeClient implements AutoCloseable {
             if (closedLocked) throw new IllegalStateException("SyncBridgeClient 已关闭");
             if (started) return;
             started = true;
-            ScheduledThreadPoolExecutor ex = new ScheduledThreadPoolExecutor(2, r -> {
-                Thread t = new Thread(r, threadPrefix + threadSeq.incrementAndGet());
-                t.setDaemon(true);
-                return t;
-            });
+            // JDK Cleaner 持有 HttpClientImpl 及其 executor，工厂若捕获 this 会反向保活
+            // HttpClientFacade 本身，导致 Cleaner 永远无法清理，连带旧插件加载器一起泄漏。
+            ScheduledThreadPoolExecutor ex = new ScheduledThreadPoolExecutor(2,
+                    Thread.ofPlatform().name(threadPrefix, 1).daemon(true)
+                            .inheritInheritableThreadLocals(false).factory());
             ex.setRemoveOnCancelPolicy(true);
             ex.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
             ex.setContinueExistingPeriodicTasksAfterShutdownPolicy(false);
@@ -184,7 +183,9 @@ public final class SyncBridgeClient implements AutoCloseable {
             watchdogTask = null;
             resetCachesLocked();
             h = http;
+            http = null;
             ex = executor;
+            executor = null;
         }
         // 在本实例线程（或 HttpClient 选择器线程）上关闭时不能等待自己退出。
         String threadName = Thread.currentThread().getName();

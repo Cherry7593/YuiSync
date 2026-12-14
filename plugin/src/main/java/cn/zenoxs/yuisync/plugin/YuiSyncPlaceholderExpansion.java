@@ -32,8 +32,11 @@ final class YuiSyncPlaceholderExpansion extends PlaceholderExpansion {
     }
 
     static void unhook(Object handle) {
-        if (handle instanceof YuiSyncPlaceholderExpansion e && e.isRegistered()) {
-            e.unregister();
+        if (!(handle instanceof YuiSyncPlaceholderExpansion e)) return;
+        // PAPI 的 isRegistered() 用 equals 判断，unregister() 按标识删除；不能误删新实例。
+        var manager = e.getPlaceholderAPI().getLocalExpansionManager();
+        if (manager.findExpansionByIdentifier(e.getIdentifier()).orElse(null) == e && !e.unregister()) {
+            e.plugin.getLogger().warning("注销 PlaceholderAPI 扩展失败: " + e.getIdentifier());
         }
     }
 
