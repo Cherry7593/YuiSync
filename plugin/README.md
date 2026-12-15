@@ -1,6 +1,6 @@
 # YuiSync MC 服务端插件（Paper / Folia 26.3）
 
-> 独立 Paper / Folia 26.3 服务端联动插件（版本 `0.1.4`，Apache-2.0），用于与 YuiSync 独立同步服桥接，提供进服自动推送同步服地址、游戏内切歌/分享广播、聊天栏一键进房、PlaceholderAPI 变量与管理员管控指令。
+> 独立 Paper / Folia 26.3 服务端联动插件（版本 `0.1.5`，Apache-2.0），用于与 YuiSync 独立同步服桥接，提供进服自动推送同步服地址、游戏内切歌/分享广播、聊天栏一键进房、PlaceholderAPI 变量与管理员管控指令。
 
 ---
 
@@ -25,7 +25,7 @@ cd server && npm ci && npm run build
 cd ../plugin && ./gradlew test build
 ```
 
-使用 Node.js 24 与 JDK 25。产物：`plugin/build/libs/YuiSync-0.1.4.jar`；不打包 Paper、PlaceholderAPI 或 Kotlin。
+使用 Node.js 24 与 JDK 25。产物：`plugin/build/libs/YuiSync-0.1.5.jar`；不打包 Paper、PlaceholderAPI 或 Kotlin。
 
 ---
 
@@ -75,7 +75,7 @@ cd ../plugin && ./gradlew test build
 | `/yuisyncadmin resume`（`/ysa resume`） | 恢复官方频道播放 |
 | `/yuisyncadmin status`（`/ysa status`） | 查看桥接连接与官方频道当前状态 |
 | `/yuisyncadmin reload`（`/ysa reload`） | **热加载**：重新读取 `config.yml`，并重建桥接连接，保留在线玩家的 Mod 识别结果 |
-| `/yuisyncadmin version`（`/ysa version`） | 查看当前插件版本（`0.1.4`） |
+| `/yuisyncadmin version`（`/ysa version`） | 查看当前插件版本（`0.1.5`） |
 
 ---
 

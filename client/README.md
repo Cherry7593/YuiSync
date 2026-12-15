@@ -13,10 +13,10 @@ cd client
 
 产物：
 
-- `mod/versions/1.21.11/build/libs/yuisync-0.1.4-1.21.11.jar`
-- `mod/versions/26.1.2/build/libs/yuisync-0.1.4-26.1.2.jar`
-- `mod/versions/26.2/build/libs/yuisync-0.1.4-26.2.jar`
-- `mod/versions/26.3/build/libs/yuisync-0.1.4-26.3.jar`
+- `mod/versions/1.21.11/build/libs/yuisync-0.1.5-1.21.11.jar`
+- `mod/versions/26.1.2/build/libs/yuisync-0.1.5-26.1.2.jar`
+- `mod/versions/26.2/build/libs/yuisync-0.1.5-26.2.jar`
+- `mod/versions/26.3/build/libs/yuisync-0.1.5-26.3.jar`
 
 联调测试需要本机 Node 24；`server/dist` 不存在时会自动执行 `npm run build`（无 `node_modules` 时先 `npm ci`）。
 网易云相关测试全部对接本地 Mock（真实解密 weapi / eapi 负载），不访问真实网易云。
