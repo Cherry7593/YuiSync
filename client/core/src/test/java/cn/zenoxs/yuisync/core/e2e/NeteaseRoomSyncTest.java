@@ -81,7 +81,7 @@ class NeteaseRoomSyncTest {
                 TrackRef free = a.netease().songDetail(1001).orElseThrow().ref();
 
                 // ---- VIP 曲：Alice 静音、Bob 播放 ----
-                ca.addTrack(vip).get(5, TimeUnit.SECONDS);
+                ca.addTracks(List.of(vip, copyright)).get(5, TimeUnit.SECONDS);
                 Await.until("Bob（VIP）播放", 8000, () -> cb.engine().state() == PlaybackState.PLAYING
                         && cb.engine().track() != null && cb.engine().track().trackId().equals("1002"));
                 Await.until("Alice 静音降级", 8000, () -> ca.engine().state() == PlaybackState.UNAVAILABLE);
@@ -100,15 +100,14 @@ class NeteaseRoomSyncTest {
                 assertEquals(1, a.notices().stream().filter(Messages.UNAVAILABLE_VIP::equals).count(), "同一首只提示一次");
 
                 // ---- 无版权：两人都静音 ----
-                ca.addTrack(copyright).get(5, TimeUnit.SECONDS);
                 ca.skip().get(5, TimeUnit.SECONDS);
                 Await.until("双方无版权降级", 8000, () -> a.notices().contains(Messages.UNAVAILABLE_COPYRIGHT)
                         && b.notices().contains(Messages.UNAVAILABLE_COPYRIGHT));
-                Await.until("无版权上报", 5000, () -> healthOf(ca, "Bob").equals("UNAVAILABLE_COPYRIGHT"));
+                Await.until("无版权上报", 5000, () -> healthOf(ca, "Bob").equals("UNAVAILABLE_COPYRIGHT")
+                        && healthOf(cb, "Alice").equals("UNAVAILABLE_COPYRIGHT"));
 
-                // ---- 切到免费曲：Alice 自动恢复出声并与 Bob 对齐 ----
-                ca.addTrack(free).get(5, TimeUnit.SECONDS);
-                ca.skip().get(5, TimeUnit.SECONDS);
+                // 全员不可播时补队：同曲不同 itemId 也要重新上报，服务端连续推进到免费曲。
+                ca.addTracks(List.of(copyright, free)).get(5, TimeUnit.SECONDS);
                 Await.until("双方播放免费曲", 8000, () -> ca.engine().state() == PlaybackState.PLAYING
                         && cb.engine().state() == PlaybackState.PLAYING
                         && ca.engine().track().trackId().equals("1001") && cb.engine().track().trackId().equals("1001"));

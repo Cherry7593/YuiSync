@@ -87,15 +87,13 @@ final class PlaybackCoordinator {
                 || !Objects.equals(prev.roomId(), s.roomId()) || prev.local() != s.local()
                 || !Objects.equals(prev.timeline().currentItem(), tl.currentItem());
         if (!s.queue().isEmpty()) source.prefetch(s.queue().get(0).track());
-        if (!changed) return;
-        drift.reset();
-        align(tl);
-        // 换了房间（如私人房间升级为在线房间、同一首歌无缝续播）时引擎状态可能不变、不会触发回调：主动补报一次本机状态，
-        // 避免成员列表一直停在服务端默认的「缓冲中」。
-        // 只在确认仍是同一首续播（引擎已加载该曲目）时补报；需要重新加载的情况交给随后的引擎状态回调。
-        boolean roomChanged = prev == null || !Objects.equals(prev.roomId(), s.roomId()) || prev.local() != s.local();
-        TrackRef loaded = engine.track();
-        if (roomChanged && loaded != null && loaded.key().equals(tl.currentItem().track().key())) onEngineState(engine.state());
+        if (changed) {
+            drift.reset();
+            align(tl);
+        } else if (!s.local() && prev.timeline() != tl) {
+            // 重连恢复完整快照时即使时间轴没变，也要重新确认当前曲目的健康状态。
+            onEngineState(engine.state(), engine.track());
+        }
     }
 
     /** 立即把本机播放对齐到时间轴（切歌 / Seek / 播放暂停 / 房间切换）。 */
@@ -107,7 +105,8 @@ final class PlaybackCoordinator {
         PlaybackState st = engine.state();
         boolean sameTrack = loaded != null && loaded.key().equals(track.key());
         if (sameTrack && st == PlaybackState.UNAVAILABLE) {
-            // 本机无权播放这首：保持静音，房间进度照走，等下一首（不反复请求接口）。
+            // 连续点到同一首时引擎不会再回调；复用不可播结果，但按新 itemId 处理。
+            onEngineState(st, loaded);
             return;
         }
         boolean needLoad = !sameTrack
@@ -121,10 +120,11 @@ final class PlaybackCoordinator {
         if (Math.abs(delta) > tolerance) {
             hardResyncs++;
             engine.load(track, expected, playing);
-        } else if (playing) {
-            engine.play(expected);
         } else {
-            engine.pause();
+            if (playing) engine.play(expected);
+            else engine.pause();
+            // 无缝切房 / 同曲续播可能不触发状态回调。
+            onEngineState(st, loaded);
         }
     }
 
@@ -165,7 +165,10 @@ final class PlaybackCoordinator {
         }
     }
 
-    void onEngineState(PlaybackState st) {
+    void onEngineState(PlaybackState st, TrackRef track) {
+        RoomSnapshot s = applied;
+        if (s == null || s.currentItem() == null || track == null || !track.key().equals(s.currentItem().track().key())) return;
+        if (st != engine.state() || (s.local() && st == PlaybackState.PAUSED)) return;
         boolean vip = engine.lastError() instanceof TrackUnavailableException t && t.reason() == TrackUnavailableException.Reason.VIP;
         PlaybackHealth h = switch (st) {
             case BUFFERING -> PlaybackHealth.BUFFERING;
@@ -174,9 +177,16 @@ final class PlaybackCoordinator {
             case ERROR -> PlaybackHealth.ERROR;
             case IDLE -> null;
         };
-        RoomSnapshot s = applied;
-        if (h == null || s == null || s.timeline().currentItem() == null) return;
-        transport.get().reportHealth(h);
+        if (h == null) return;
+        RoomTransport.HealthAction action = transport.get().reportHealth(s, h);
+        if (s.local() && st == PlaybackState.UNAVAILABLE) {
+            switch (action) {
+                case SKIPPED -> notices.accept(vip ? Messages.SKIPPED_VIP : Messages.SKIPPED_COPYRIGHT);
+                case STOPPED -> notices.accept(vip ? Messages.NO_PLAYABLE_VIP : Messages.NO_PLAYABLE_COPYRIGHT);
+                case NONE -> { } // 已切歌或暂停
+            }
+            return;
+        }
         String msg = switch (st) {
             case UNAVAILABLE -> vip ? Messages.UNAVAILABLE_VIP : Messages.UNAVAILABLE_COPYRIGHT;
             case ERROR -> Messages.LOAD_FAILED;

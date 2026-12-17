@@ -2,6 +2,7 @@ package cn.zenoxs.yuisync.core.e2e;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.YuiSyncClient;
+import cn.zenoxs.yuisync.core.audio.MemoryPcmSource;
 import cn.zenoxs.yuisync.core.audio.MockAudioOutput;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.QueueItem;
@@ -96,6 +97,7 @@ class OfficialChannelSyncTest {
 
     private YuiSyncClient client(ServerProcess s, String name) throws Exception {
         YuiSyncClient c = YuiSyncClient.builder().httpUrl(s.httpUrl()).username(name).joinHook(MojangJoinHook.DEV_SKIP)
+                .musicSource("fixture", MemoryPcmSource.playable())
                 .audioOutput(MockAudioOutput::new).cacheDir(tmp.resolve("cache-" + name)).build();
         c.connect().get(15, TimeUnit.SECONDS);
         return c;

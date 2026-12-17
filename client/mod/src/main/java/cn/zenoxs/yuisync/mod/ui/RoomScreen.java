@@ -2,6 +2,7 @@ package cn.zenoxs.yuisync.mod.ui;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.YuiSyncClient;
+import cn.zenoxs.yuisync.core.audio.PlaybackState;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.RoomMember;
@@ -200,8 +201,9 @@ public final class RoomScreen extends BaseScreen {
         boolean showVoteProgress = canControl && RoomView.voteActive(s);
 
         // 无 VIP / 无版权降级提示（窄栏自动折两行）
-        String notice = track == null ? null
-                : RoomView.degradeNotice(client().engine().state(), client().engine().lastError());
+        PlaybackState state = client().engine().state();
+        String notice = track == null || (s.local() && state == PlaybackState.UNAVAILABLE) ? null
+                : RoomView.degradeNotice(state, client().engine().lastError());
         List<String> noticeLines = notice == null ? List.of() : g.wrap(notice, iw - 8, 2);
         // 封面按剩余空间自适应：先保证标题 / 提示 / 进度 / 播控 / 两行歌词放得下
         int reserved = 24 + (noticeLines.isEmpty() ? 0 : noticeLines.size() * 10 + 8) + 24 + 30 + 26 + (fmOn ? 18 : 0)

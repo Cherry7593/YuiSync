@@ -62,7 +62,7 @@ public final class RoomController implements AutoCloseable {
         engine.setListener(new AudioEngine.Listener() {
             @Override
             public void onStateChanged(PlaybackState state, TrackRef track) {
-                post(() -> coordinator.onEngineState(state));
+                post(() -> coordinator.onEngineState(state, track));
             }
         });
         loop.scheduleAtFixedRate(() -> guard(coordinator::checkDrift), driftCheckIntervalMs, driftCheckIntervalMs,
@@ -344,6 +344,11 @@ public final class RoomController implements AutoCloseable {
     /** 只往 {@code expectedRoomId} 房间批量点歌（房间已变化则 STALE_STATE 失败）。 */
     public CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId) {
         return active.queueAddBatch(tracks, expectedRoomId);
+    }
+
+    /** 私人漫游自动续歌，不重置连续不可播护栏。 */
+    public CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, String expectedRoomId) {
+        return active.queueAddBatch(tracks, expectedRoomId, true);
     }
 
     public CompletableFuture<Void> queueRemove(String itemId) {

@@ -99,6 +99,7 @@ export interface RoomChangeObserver {
 /** 桥接管理员对官方频道的控制动作。 */
 export type OfficialControlAction = 'skip' | 'pause' | 'resume';
 
+const MAX_UNAVAILABLE_SKIPS = 5;
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function memberQueueLimitError(limit: number): ProtocolError {
@@ -377,8 +378,7 @@ export class RoomManager {
     // 空闲时自动切入播放。
     const idle = room.timeline.status === 'STOPPED' && !room.timeline.currentItem;
     if (idle) room.advance(nowMs);
-    this.broadcastQueue(room);
-    if (idle) this.onTimelineChanged(room);
+    this.afterEnqueue(room, idle, false);
     return this.result(room, { itemId: item.itemId });
   }
 
@@ -408,8 +408,7 @@ export class RoomManager {
     const nowMs = this.now();
     const items = tracks.slice(0, take).map((t) => room.makeItem(t, actor, nowMs));
     const idle = room.enqueueAll(items, nowMs);
-    this.broadcastQueue(room);
-    if (idle) this.onTimelineChanged(room);
+    this.afterEnqueue(room, idle, p.autoRefill === true);
     // 因个人上限（而非房间总容量）截断时告诉客户端原因。
     const memberLimited = take < tracks.length && memberRemaining <= available;
     return this.result(room, {
@@ -418,6 +417,14 @@ export class RoomManager {
       skippedCount: tracks.length - take,
       ...(memberLimited ? { limitReason: 'MEMBER_QUEUE_LIMIT', memberLimit: limit } : {}),
     });
+  }
+
+  private afterEnqueue(room: Room, started: boolean, autoRefill: boolean): void {
+    if (!autoRefill) room.unavailableSkips = 0;
+    // 之前全员不可播但没有下一首：新歌入队后直接接播，只广播最终队列。
+    if (!started && this.skipIfUnavailable(room)) return;
+    this.broadcastQueue(room);
+    if (started) this.onTimelineChanged(room);
   }
 
   queueRemove(actor: Actor, d: unknown): OpResult {
@@ -432,6 +439,7 @@ export class RoomManager {
       if (!room.canControl(actor.uuid) && current.addedByUuid !== actor.uuid) {
         throw new ProtocolError('PERMISSION_DENIED', '只能移除自己点的歌');
       }
+      room.unavailableSkips = 0;
       this.advanceRoom(room);
       this.broadcastQueue(room);
       this.onTimelineChanged(room);
@@ -457,7 +465,7 @@ export class RoomManager {
       const hadQueue = room.queue.length;
       if (!room.play(this.now())) throw new ProtocolError('NOTHING_TO_PLAY', '没有可播放的歌曲');
       if (room.queue.length !== hadQueue) this.broadcastQueue(room);
-      this.onTimelineChanged(room);
+      if (!this.skipIfUnavailable(room)) this.onTimelineChanged(room);
     }
     return this.result(room);
   }
@@ -486,10 +494,7 @@ export class RoomManager {
     const room = this.requireControl(actor, d);
     // 已停止且无待播：空操作，不递增 stateVersion。
     if (!room.timeline.currentItem && room.queue.length === 0) return this.result(room);
-    const hadQueue = room.queue.length;
-    this.advanceRoom(room);
-    if (room.queue.length !== hadQueue) this.broadcastQueue(room);
-    this.onTimelineChanged(room);
+    this.skipCurrent(room);
     return this.result(room);
   }
 
@@ -550,7 +555,7 @@ export class RoomManager {
     vote.required = required;
     const count = vote.voters.size;
     if (count >= required) {
-      this.passVote(room);
+      this.skipCurrent(room);
       return this.result(room, { voted: true, alreadyVoted: false, passed: true, count, required });
     }
     this.broadcastVote(room);
@@ -562,11 +567,36 @@ export class RoomManager {
     const p = isObject(d) ? d : {};
     const health = validateHealth(p.health);
     const member = room.members.get(actor.uuid);
-    if (member && member.health !== health) {
+    const itemId = optionalString(p.itemId, 'itemId');
+    this.requireExpectedRoom(room, p);
+    if (member?.presence !== 'ONLINE' || (itemId !== undefined && itemId !== room.timeline.currentItem?.itemId)) {
+      return this.result(room);
+    }
+    // 旧客户端没有 itemId：仍展示状态，但不能据此切歌或重置护栏。
+    member.unavailableItemId = health === 'UNAVAILABLE_COPYRIGHT' || health === 'UNAVAILABLE_VIP' ? itemId : undefined;
+    if (member.health !== health) {
       member.health = health;
       this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) });
     }
+    if (itemId && health === 'READY') room.unavailableSkips = 0;
+    if (member.unavailableItemId) this.skipIfUnavailable(room);
     return this.result(room);
+  }
+
+  private skipIfUnavailable(room: Room): boolean {
+    const { currentItem, status } = room.timeline;
+    if (!currentItem || status !== 'PLAYING' || room.unavailableSkips >= MAX_UNAVAILABLE_SKIPS) return false;
+    if (!room.queue.length && !(room.isOfficial && this.opts.channel?.idlePlaylist)) return false;
+    let online = false;
+    for (const member of room.members.values()) {
+      if (member.presence !== 'ONLINE') continue;
+      online = true;
+      if (member.unavailableItemId !== currentItem.itemId) return false;
+    }
+    if (!online) return false;
+    room.unavailableSkips++;
+    this.advanceAndBroadcast(room);
+    return true;
   }
 
   // ======================= 连接生命周期 =======================
@@ -577,10 +607,12 @@ export class RoomManager {
     const member = room?.members.get(uuid);
     if (!room || !member || member.presence === 'RECONNECTING') return;
     member.presence = 'RECONNECTING';
+    member.unavailableItemId = undefined;
     this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) }, uuid);
     this.emitChange(room, [uuid]);
     // 掉线成员不再计入在线人数：撤销其票并重算阈值。
     this.recheckVote(room);
+    this.skipIfUnavailable(room);
     member.graceTimer = setTimeout(
       this.safely('reconnectGrace', () => {
         member.graceTimer = undefined;
@@ -608,11 +640,7 @@ export class RoomManager {
       case 'skip': {
         const hasNext = room.queue.length > 0 || !!this.opts.channel?.idlePlaylist;
         if (!t.currentItem && !hasNext) break;
-        this.clearVote(room, true);
-        const hadQueue = room.queue.length;
-        this.advanceRoom(room, true);
-        if (room.queue.length !== hadQueue) this.broadcastQueue(room);
-        this.onTimelineChanged(room);
+        this.skipCurrent(room, true);
         break;
       }
       case 'pause':
@@ -621,7 +649,7 @@ export class RoomManager {
       case 'resume':
         if (t.status === 'PLAYING') break;
         if (t.status === 'PAUSED' && t.currentItem) {
-          if (room.play(nowMs)) this.onTimelineChanged(room);
+          if (room.play(nowMs) && !this.skipIfUnavailable(room)) this.onTimelineChanged(room);
           break;
         }
         if (!this.ensureOfficialPlayback(room, true)) {
@@ -711,6 +739,7 @@ export class RoomManager {
     this.broadcast(room, S2C.ROOM_MEMBER_LEAVE, { roomId: room.roomId, uuid, reason });
     // 离开者的票作废，在线人数变少可能使已有票数达标。
     this.recheckVote(room);
+    this.skipIfUnavailable(room);
 
     if (room.members.size === 0) {
       // 官方频道永不回收；当前曲目播完后停在 STOPPED，等下一位玩家进来再起播。
@@ -813,11 +842,21 @@ export class RoomManager {
         this.scheduleAdvance(room);
         return;
       }
-      const hadQueue = room.queue.length;
-      this.advanceRoom(room);
-      if (room.queue.length !== hadQueue) this.broadcastQueue(room);
-      this.onTimelineChanged(room);
+      this.advanceAndBroadcast(room);
     }), remaining);
+  }
+
+  /** 手动切歌（含投票、桥接）重置护栏，自然播完和自动跳过均不重置。 */
+  private skipCurrent(room: Room, explicitControl = false): void {
+    room.unavailableSkips = 0;
+    this.advanceAndBroadcast(room, explicitControl);
+  }
+
+  private advanceAndBroadcast(room: Room, explicitControl = false): void {
+    const hadQueue = room.queue.length;
+    this.advanceRoom(room, explicitControl);
+    if (room.queue.length !== hadQueue) this.broadcastQueue(room);
+    this.onTimelineChanged(room);
   }
 
   /** 包装定时器回调：异常只记录，不冒泡成 uncaughtException 拖垮进程。 */
@@ -891,15 +930,6 @@ export class RoomManager {
     if (broadcast) this.broadcastVote(room);
   }
 
-  /** 投票通过：清票、切歌并广播。 */
-  private passVote(room: Room): void {
-    this.clearVote(room, true);
-    const hadQueue = room.queue.length;
-    this.advanceRoom(room);
-    if (room.queue.length !== hadQueue) this.broadcastQueue(room);
-    this.onTimelineChanged(room);
-  }
-
   /** 成员变化后重算投票：移除不再在线的投票人，按新在线人数重算阈值，必要时自动通过。 */
   private recheckVote(room: Room): void {
     const vote = room.voteSkip;
@@ -919,7 +949,7 @@ export class RoomManager {
     if (vote.voters.size === 0) {
       this.clearVote(room, true);
     } else if (vote.voters.size >= vote.required) {
-      this.passVote(room);
+      this.skipCurrent(room);
     } else if (changed) {
       this.broadcastVote(room);
     }

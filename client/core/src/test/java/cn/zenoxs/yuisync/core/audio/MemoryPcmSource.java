@@ -8,7 +8,12 @@ import java.io.IOException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /** 内存 WAV 来源（可模拟打开延迟），用于不依赖网络的引擎测试。 */
-final class MemoryPcmSource implements MusicSourceProvider {
+public final class MemoryPcmSource implements MusicSourceProvider {
+    /** 队列、投票联调用的自定义曲目 ID 不在服务端测试音库中，提供可播放的音频以免触发全员不可播。 */
+    public static MemoryPcmSource playable() {
+        return new MemoryPcmSource(new PcmFormat(22_050, 1), 220_500, 0);
+    }
+
     final PcmFormat format;
     final byte[] wav;
     final long openDelayMs;

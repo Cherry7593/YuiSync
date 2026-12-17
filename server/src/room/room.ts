@@ -31,6 +31,8 @@ export interface MemberState {
   /** 全局单调加入序号，同毫秒加入时保证顺位确定。 */
   joinSeq: number;
   health: PlaybackHealth;
+  /** 只有明确绑定当前队列项的健康状态才参与自动切歌。 */
+  unavailableItemId?: string;
   presence: MemberPresence;
   graceTimer?: NodeJS.Timeout;
 }
@@ -60,6 +62,7 @@ export class Room {
   /** 房间处于 PUBLIC 时非豁免成员的个人待播上限；0 表示不限。 */
   readonly publicQueueLimit: number;
   voteSkip: VoteSkipRuntime | null = null;
+  unavailableSkips = 0;
   name: string;
   visibility: RoomVisibility;
   permissions: RoomPermissions;

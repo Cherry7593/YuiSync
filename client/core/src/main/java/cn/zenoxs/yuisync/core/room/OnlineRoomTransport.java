@@ -57,7 +57,8 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
     private volatile Consumer<RoomSnapshot> sink = s -> {
     };
     private volatile RoomSnapshot current;
-    private volatile PlaybackHealth lastHealth;
+    private record HealthReport(String roomId, String itemId, PlaybackHealth health) {}
+    private volatile HealthReport lastHealth;
     private final AtomicLong staleDropped = new AtomicLong();
     /**
      * 切房纪元：发出建房 / 加入 / 离开请求时（而非收到响应时）递增。旧服逐首降级没有服务端房间校验，
@@ -185,7 +186,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
      * 旧同步服回 {@code UNKNOWN_OP} 时自动降级为逐首 {@code QUEUE_ADD}。
      */
     @Override
-    public CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId) {
+    public CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId, boolean autoRefill) {
         RoomSnapshot cur = current;
         if (cur == null) return CompletableFuture.failedFuture(new SyncException("NOT_IN_ROOM", Messages.NOT_IN_ONLINE_ROOM));
         if (expectedRoomId != null && !expectedRoomId.equals(cur.roomId())) {
@@ -194,11 +195,11 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         if (tracks == null || tracks.isEmpty()) {
             return CompletableFuture.failedFuture(new SyncException("INVALID_PAYLOAD", "没有要加入的歌曲"));
         }
-        return sendChunks(List.copyOf(tracks), 0, new BatchAddResult(0, 0), cur.roomId(), roomEpoch.get());
+        return sendChunks(List.copyOf(tracks), 0, new BatchAddResult(0, 0), cur.roomId(), roomEpoch.get(), autoRefill);
     }
 
     private CompletableFuture<BatchAddResult> sendChunks(List<TrackRef> all, int from, BatchAddResult acc, String roomId,
-                                                         long epoch) {
+                                                         long epoch, boolean autoRefill) {
         if (from >= all.size()) return CompletableFuture.completedFuture(acc);
         JsonArray arr = new JsonArray();
         int to = from;
@@ -221,6 +222,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         JsonObject d = new JsonObject();
         d.addProperty("roomId", roomId);
         d.add("tracks", arr);
+        if (autoRefill) d.addProperty("autoRefill", true);
         return conn.request(Protocol.QUEUE_ADD_BATCH, d).handle((f, e) -> {
             if (e == null) {
                 BatchAddResult r = Protocol.parseBatchAddResult(f.d());
@@ -228,7 +230,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 if (r.skippedCount() > 0) {
                     return CompletableFuture.completedFuture(sum.plus(new BatchAddResult(0, all.size() - end)));
                 }
-                return sendChunks(all, end, sum, roomId, epoch);
+                return sendChunks(all, end, sum, roomId, epoch, autoRefill);
             }
             Throwable c = cause(e);
             if (SyncException.hasCode(c, "UNKNOWN_OP")) return addOneByOne(all, from, acc, roomId, epoch);
@@ -336,15 +338,20 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
     }
 
     @Override
-    public void reportHealth(PlaybackHealth health) {
-        if (current == null || health == lastHealth) return;
-        lastHealth = health;
+    public HealthAction reportHealth(RoomSnapshot s, PlaybackHealth health) {
+        if (current == null || s.local() || s.currentItem() == null) return HealthAction.NONE;
+        HealthReport report = new HealthReport(s.roomId(), s.currentItem().itemId(), health);
+        if (report.equals(lastHealth)) return HealthAction.NONE;
+        lastHealth = report;
         JsonObject d = new JsonObject();
+        d.addProperty("roomId", report.roomId());
+        d.addProperty("itemId", report.itemId());
         d.addProperty("health", health.name());
         conn.request(Protocol.MEMBER_HEALTH_REPORT, d).exceptionally(e -> {
-            lastHealth = null;
+            if (lastHealth == report) lastHealth = null;
             return null;
         });
+        return HealthAction.NONE;
     }
 
     private CompletableFuture<Void> ack(String op, JsonObject d) {
@@ -366,9 +373,8 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 s = s.withTimeline(cur.timeline());
             }
             if (s.queueVersion() < cur.queueVersion()) s = s.withQueue(cur.queue(), cur.queueVersion());
-        } else {
-            lastHealth = null;
         }
+        lastHealth = null;
         publish(s);
         return s;
     }

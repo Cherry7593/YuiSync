@@ -85,13 +85,15 @@
 | C2S Op | 权限校验 | 说明 |
 |---|---|---|
 | `QUEUE_ADD` | 房主或 `membersCanAddQueue` | 添加 `TrackRef` 到队列；若当前空闲则自动切入播放并推进 `stateVersion`。受每人待播上限约束（§4.5），超限回 `ERROR { code: "MEMBER_QUEUE_LIMIT", limit }` |
-| `QUEUE_ADD_BATCH` | 房主或 `membersCanAddQueue` | 原子批量入队 `{ tracks: TrackRef[], roomId? }`（携带 `roomId` 且与当前房间不符时回 `STALE_STATE`，防止切房后投错房间）（1..`maxQueueLength` 首）。先全量校验，任一曲目非法或含违禁字段则整批拒绝；再按剩余容量顺序入队，超出部分跳过（队列已满时回 `QUEUE_FULL`）。空闲房间自动起播第一首。整批只递增一次 `queueVersion`、广播一次 `ROOM_QUEUE_UPDATE`，只消耗一次点歌限流配额，支持 `reqId` 幂等。ACK 附带 `{ itemIds, addedCount, skippedCount }`；受每人待播上限时按 `min(房间剩余容量, 个人剩余额度)` 截断，因个人上限截断时另附 `{ limitReason: "MEMBER_QUEUE_LIMIT", memberLimit }`，个人额度为 0 时回 `MEMBER_QUEUE_LIMIT`。旧服务端回 `UNKNOWN_OP` 时客户端自动降级为逐首 `QUEUE_ADD`；客户端按每帧最多 25 首且不超过 48KB 分片发送（远离 64KB 帧上限），每片携带 `roomId` |
+| `QUEUE_ADD_BATCH` | 房主或 `membersCanAddQueue` | 原子批量入队 `{ tracks: TrackRef[], roomId?, autoRefill? }`（携带 `roomId` 且与当前房间不符时回 `STALE_STATE`，防止切房后投错房间）（1..`maxQueueLength` 首）。先全量校验，任一曲目非法或含违禁字段则整批拒绝；再按剩余容量顺序入队，超出部分跳过（队列已满时回 `QUEUE_FULL`）。空闲房间自动起播第一首。整批入队只递增一次 `queueVersion`（若触发不可播切歌，出队另计），广播一次 `ROOM_QUEUE_UPDATE`，只消耗一次点歌限流配额，支持 `reqId` 幂等。ACK 附带 `{ itemIds, addedCount, skippedCount }`；受每人待播上限时按 `min(房间剩余容量, 个人剩余额度)` 截断，因个人上限截断时另附 `{ limitReason: "MEMBER_QUEUE_LIMIT", memberLimit }`，个人额度为 0 时回 `MEMBER_QUEUE_LIMIT`。旧服务端回 `UNKNOWN_OP` 时客户端自动降级为逐首 `QUEUE_ADD`；客户端按每帧最多 25 首且不超过 48KB 分片发送（远离 64KB 帧上限），每片携带 `roomId` |
 | `QUEUE_REMOVE` | 有控播权者（房主 / `membersCanControl` / 官方频道管理员）或点歌人本人 | 从队列移除指定 `itemId`（普通成员可撤回自己点、尚未开播的歌，不能删别人的）；移除当前曲目等价于切歌 |
 | `PLAYBACK_PLAY` / `PLAYBACK_PAUSE` | 房主或 `membersCanControl` | 切换播放/暂停，服务端冻结或重启 `anchorServerTimeMs` |
 | `PLAYBACK_SEEK` | 房主或 `membersCanControl` | 指定 `positionMs`，服务端校验范围 `[0, durationMs]` 并广播新时间轴 |
 | `PLAYBACK_SKIP` | 房主或 `membersCanControl` | 切至队列下一首（无下一首则进入 `STOPPED`）。播控操作均可携带 `expectedStateVersion`（过期回 `STALE_STATE`）与 `roomId`（与当前房间不符回 `STALE_STATE`） |
 | `PLAYBACK_VOTE_SKIP` | 任意成员 | 投票切当前曲目 `{ itemId?, roomId? }`（`itemId` 与当前曲目不符回 `STALE_STATE`）。详见 §4.6 |
-| `MEMBER_HEALTH_REPORT` | 任意成员 | 上报本机对当前曲目的状态（`READY` / `BUFFERING` / `UNAVAILABLE_VIP` 等），仅状态变化时上报 |
+| `MEMBER_HEALTH_REPORT` | 任意成员 | 上报 `{ roomId, itemId, health }`，切歌、恢复房间或状态变化时发送；忽略过期项，旧客户端缺少 `itemId` 时只更新展示 |
+
+播放中至少有一人在线，且每位在线成员均对当前 `itemId` 上报 `UNAVAILABLE_COPYRIGHT` 或 `UNAVAILABLE_VIP` 时，服务端切到待播队首或官方频道兜底曲目，广播正常队列与时间轴更新。断线占位不计入；没有下一首时等待补队。连续自动跳过最多 5 首，当前项收到 `READY` 或玩家手动切歌、点歌时重置；私人漫游补队标记 `autoRefill: true`，不重置。
 
 ### 4.3 服务端增量同步与周期校验（S2C）
 - **`ROOM_TIMELINE_UPDATE`**：任何播放状态变更（切歌/暂停/恢复/Seek）立即推送：

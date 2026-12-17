@@ -64,7 +64,7 @@ public final class NeteaseState {
         this.fm = new PersonalFmController(PersonalFmController.of(client), new PersonalFmController.RoomOps() {
             @Override
             public CompletableFuture<BatchAddResult> addTracks(String roomId, List<TrackRef> tracks) {
-                return session.client().addTracks(tracks, roomId);
+                return session.client().rooms().refillQueue(tracks, roomId);
             }
 
             @Override

@@ -49,7 +49,12 @@ public interface RoomTransport {
      * @param expectedRoomId 非 null 时只往该房间加：房间已变化（切房 / 退房）则以 {@code SyncException("STALE_STATE")} 失败，
      *                       绝不把歌投进别的房间
      */
-    CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId);
+    default CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId) {
+        return queueAddBatch(tracks, expectedRoomId, false);
+    }
+
+    /** 私人漫游的自动补队不能当作手动点歌重置跳过上限。 */
+    CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId, boolean autoRefill);
 
     CompletableFuture<Void> queueRemove(String itemId);
 
@@ -72,8 +77,10 @@ public interface RoomTransport {
         return CompletableFuture.failedFuture(new SyncException("NOT_IN_ROOM", Messages.NOT_IN_ONLINE_ROOM));
     }
 
-    /** 仅状态变化时上报。 */
-    void reportHealth(PlaybackHealth health);
+    enum HealthAction { NONE, SKIPPED, STOPPED }
+
+    /** 仅针对给定快照的当前曲目上报；私人房间返回本机实际执行的动作。 */
+    HealthAction reportHealth(RoomSnapshot snapshot, PlaybackHealth health);
 
     /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列。 */
     record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue) {

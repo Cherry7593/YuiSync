@@ -26,6 +26,8 @@ public final class LocalRoomTransport implements RoomTransport {
     /** 待播队列上限（与同步服默认 maxQueueLength 一致）。 */
     public static final int MAX_QUEUE = 100;
 
+    private static final int MAX_UNAVAILABLE_SKIPS = 10;
+    private int unavailableSkips;
     private final TimeSource time;
     private final ScheduledExecutorService timers;
     private final String selfName;
@@ -120,6 +122,7 @@ public final class LocalRoomTransport implements RoomTransport {
 
     /** 用已有状态初始化（在线房间失联时降级保留当前曲目、进度与队列）。 */
     public synchronized void seed(InitialState init) {
+        unavailableSkips = 0;
         queue.clear();
         for (TrackRef t : init.queue()) queue.add(makeItem(t));
         queueVersion++;
@@ -143,6 +146,7 @@ public final class LocalRoomTransport implements RoomTransport {
 
     /** 清空为闲置私人房间（不推送）。 */
     public synchronized void reset() {
+        unavailableSkips = 0;
         queue.clear();
         queueVersion++;
         setTimeline(PlaybackStatus.STOPPED, null, 0);
@@ -178,6 +182,7 @@ public final class LocalRoomTransport implements RoomTransport {
     @Override
     public synchronized CompletableFuture<Void> queueAdd(TrackRef track) {
         if (queue.size() >= MAX_QUEUE) return CompletableFuture.failedFuture(new SyncException("QUEUE_FULL", "队列已满"));
+        unavailableSkips = 0;
         queue.add(makeItem(track));
         queueVersion++;
         if (timeline.currentItem() == null) advance();
@@ -186,7 +191,8 @@ public final class LocalRoomTransport implements RoomTransport {
     }
 
     @Override
-    public synchronized CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId) {
+    public synchronized CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId,
+                                                                       boolean autoRefill) {
         if (expectedRoomId != null && !LOCAL_ROOM_ID.equals(expectedRoomId)) {
             return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"));
         }
@@ -195,11 +201,14 @@ public final class LocalRoomTransport implements RoomTransport {
         }
         int available = MAX_QUEUE - queue.size();
         if (available <= 0) return CompletableFuture.failedFuture(new SyncException("QUEUE_FULL", "队列已满"));
+        if (!autoRefill) unavailableSkips = 0;
         int take = Math.min(tracks.size(), available);
         for (int i = 0; i < take; i++) queue.add(makeItem(tracks.get(i)));
         // 整批（含空闲起播）只递增一次 queueVersion，与服务端 Room.enqueueAll 一致。
         queueVersion++;
-        if (timeline.currentItem() == null) setTimeline(PlaybackStatus.PLAYING, queue.remove(0), 0);
+        if (timeline.currentItem() == null && unavailableSkips < MAX_UNAVAILABLE_SKIPS) {
+            setTimeline(PlaybackStatus.PLAYING, queue.remove(0), 0);
+        }
         publish();
         return done(new BatchAddResult(take, tracks.size() - take));
     }
@@ -207,13 +216,11 @@ public final class LocalRoomTransport implements RoomTransport {
     @Override
     public synchronized CompletableFuture<Void> queueRemove(String itemId) {
         QueueItem cur = timeline.currentItem();
-        if (cur != null && cur.itemId().equals(itemId)) {
-            advance();
-        } else if (queue.removeIf(q -> q.itemId().equals(itemId))) {
-            queueVersion++;
-        } else {
+        if (cur != null && cur.itemId().equals(itemId)) return skip();
+        if (!queue.removeIf(q -> q.itemId().equals(itemId))) {
             return CompletableFuture.failedFuture(new SyncException("ITEM_NOT_FOUND", "队列中没有该歌曲"));
         }
+        queueVersion++;
         publish();
         return done(null);
     }
@@ -256,6 +263,7 @@ public final class LocalRoomTransport implements RoomTransport {
     @Override
     public synchronized CompletableFuture<Void> skip() {
         if (timeline.currentItem() == null && queue.isEmpty()) return done(null);
+        unavailableSkips = 0;
         advance();
         publish();
         return done(null);
@@ -270,7 +278,23 @@ public final class LocalRoomTransport implements RoomTransport {
     }
 
     @Override
-    public void reportHealth(PlaybackHealth health) {
-        // 本地房间无需上报
+    public synchronized HealthAction reportHealth(RoomSnapshot s, PlaybackHealth health) {
+        // 检查和推进在同一把锁下，避免晚到的音频回调跳过用户刚切到的歌。
+        if (!s.local() || !timeline.playing() || !timeline.currentItem().equals(s.currentItem())) return HealthAction.NONE;
+        if (health == PlaybackHealth.READY) unavailableSkips = 0;
+        if (health != PlaybackHealth.UNAVAILABLE_VIP && health != PlaybackHealth.UNAVAILABLE_COPYRIGHT) {
+            return HealthAction.NONE;
+        }
+        boolean skip = !queue.isEmpty() && unavailableSkips < MAX_UNAVAILABLE_SKIPS;
+        if (skip) {
+            unavailableSkips++;
+            advance();
+        } else {
+            // 空队列也锁住自动起播，避免漫游每次只补一首时反复从 STOPPED 重启。
+            unavailableSkips = MAX_UNAVAILABLE_SKIPS;
+            setTimeline(PlaybackStatus.STOPPED, null, 0);
+        }
+        publish();
+        return skip ? HealthAction.SKIPPED : HealthAction.STOPPED;
     }
 }
