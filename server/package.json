@@ -2,8 +2,8 @@
   "name": "yuisync-server",
   "version": "0.1.6",
   "private": true,
-  "description": "YuiSync 独立音乐同步服务端（阶段三原型）",
-  "license": "UNLICENSED",
+  "description": "YuiSync 独立音乐同步服务端",
+  "license": "Apache-2.0",
   "type": "module",
   "engines": {
     "node": ">=24"

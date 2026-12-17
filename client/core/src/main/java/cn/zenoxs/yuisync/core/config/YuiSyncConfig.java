@@ -30,7 +30,7 @@ public final class YuiSyncConfig {
     public static final double HUD_SCALE_MAX = 1.4;
     public static final double HUD_OPACITY_MIN = 0.3;
     /** 默认公共同步服地址（开箱即用；用户可改为自建服或清空仅用本地私人房间）。 */
-    public static final String DEFAULT_SERVER_URL = "https://yuisync.zenoxs.cn";
+    public static final String DEFAULT_SERVER_URL = "https://sync.zenoxs.cn";
     /** 缓存上限可调范围（MB）。 */
     public static final int CACHE_MIN_MB = 64;
     public static final int CACHE_MAX_MB = 16_384;

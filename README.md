@@ -33,7 +33,7 @@ YuiSync/
 
 1. 在 [Releases](https://github.com/Cherry7593/YuiSync/releases) 下载对应 Minecraft 版本的 `yuisync-<version>-<mc>.jar`（当前支持 Fabric `1.21.11`、`26.1.2`、`26.2` 与 `26.3`）。
 2. 确保已安装 **Fabric API**，将 `.jar` 放入 `.minecraft/mods/` 目录后启动游戏。
-3. 游戏内默认按 **`K`** 打开 YuiSync 界面（可在游戏按键设置中修改）。
+3. 游戏内默认按 **`K`** 打开 YuiSync 界面（可在游戏按键设置中修改）。客户端默认内置公共免费体验同步服 `https://sync.zenoxs.cn`（开箱即用，也可随时在设置中改为自建同步服；若加入安装了 YuiSync 插件的服务器会自动临时切换至该服专属同步服）。
 
 ### 服主（自建同步服 & 可选 MC 插件）
 
