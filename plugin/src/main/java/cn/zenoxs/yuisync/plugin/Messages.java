@@ -28,6 +28,14 @@ final class Messages {
         entry("pause", "<prefix><#6FDB8A>✔ <#E2E8F0>已暂停官方频道播放"),
         entry("resume", "<prefix><#6FDB8A>✔ <#E2E8F0>已继续官方频道播放"),
         entry("reload", "<prefix><#6FDB8A>✔ <#E2E8F0>已重载配置并刷新同步服连接"),
+        entry("idle-loading", "正在拉取并同步服务器空闲歌单，请稍候…"),
+        entry("idle-updated", "已更新服务器空闲歌单为「<name>」（共 <count> 首，<mode>）"),
+        entry("idle-skipped", "，已自动跳过 <skipped> 首不可播曲目"),
+        entry("idle-shuffle", "已将服务器空闲歌单切换为<mode>"),
+        entry("idle-status", "当前服务器空闲歌单：「<name>」｜ 共 <count> 首 ｜ <mode> ｜ 来源：<source>"),
+        entry("idle-disabled", "当前服务器未启用空闲歌单"),
+        entry("idle-error", "更新空闲歌单失败：<reason>"),
+        entry("idle-usage", "用法：/ysa idle <status|set <网易云歌单链接或ID>|reload|shuffle <on|off>>"),
         entry("control-error", "<prefix><#FF6B6B>✖ <#E2E8F0><reason>"),
         entry("denied", "<prefix><#FF6B6B>✖ <#E2E8F0>你没有执行这项管理操作的权限")
     );

@@ -155,6 +155,13 @@ export class RoomManager {
     return this.official;
   }
 
+  /** 只替换下一次兜底的来源；沿用入房时的起播条件，不打断当前曲目或暂停状态。 */
+  replaceIdlePlaylist(playlist: IdlePlaylist): void {
+    if (!this.official || !this.opts.channel) return;
+    this.opts.channel.idlePlaylist = playlist;
+    this.ensureOfficialPlayback(this.official);
+  }
+
   /** 房间人数上限：官方频道用 channel.maxMembers，其余用全局 maxRoomMembers。 */
   memberCapOf(room: Room): number {
     return room.isOfficial && this.opts.channel ? this.opts.channel.maxMembers : this.opts.maxRoomMembers;

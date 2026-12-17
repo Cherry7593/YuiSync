@@ -10,7 +10,8 @@ import { registerBridgeRoutes } from './bridge/routes.js';
 import type { ServerConfig } from './config.js';
 import { openDatabase } from './db.js';
 import { PROTOCOL_VERSION } from './protocol.js';
-import { loadIdlePlaylist, type IdlePlaylist } from './room/idle-playlist.js';
+import type { IdlePlaylist } from './room/idle-playlist.js';
+import { IdleService } from './room/idle-service.js';
 import { RoomManager, type OfficialChannelOptions } from './room/room-manager.js';
 import { InviteStore } from './social/invites.js';
 import { SocialService } from './social/service.js';
@@ -28,6 +29,8 @@ export interface ServerDeps {
   logger?: boolean;
   /** 直接注入兜底歌单（优先于 channel.idlePlaylistPath；测试用）。 */
   idlePlaylist?: IdlePlaylist | null;
+  /** 测试时将公开元数据请求路由至本地 HTTP 服务。 */
+  playlistFetch?: typeof fetch;
 }
 
 export interface YuiSyncServer {
@@ -86,17 +89,6 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
   let channel: OfficialChannelOptions | undefined;
   if (config.channel.enabled) {
     const ch = config.channel;
-    let idlePlaylist: IdlePlaylist | null = null;
-    if (deps.idlePlaylist !== undefined) {
-      idlePlaylist = deps.idlePlaylist;
-    } else if (ch.idlePlaylistPath) {
-      idlePlaylist = loadIdlePlaylist(ch.idlePlaylistPath, {
-        log: app.log,
-        ...(ch.idleShuffle !== undefined ? { shuffleOverride: ch.idleShuffle } : {}),
-      });
-    } else {
-      app.log.info('未配置 YUISYNC_CHANNEL_IDLE_PLAYLIST_PATH，官方频道不启用兜底歌单');
-    }
     channel = {
       roomId: ch.roomId,
       roomCode: ch.roomCode,
@@ -105,12 +97,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       maxQueuePerMember: ch.maxQueuePerMember,
       idleRequesterName: ch.idleRequesterName,
       adminUuids: ch.adminUuids,
-      idlePlaylist,
     };
-    app.log.info(
-      { roomId: ch.roomId, roomCode: ch.roomCode, admins: ch.adminUuids.length, idle: idlePlaylist?.size ?? 0 },
-      '官方频道已启用',
-    );
   }
   const rooms = new RoomManager(
     {
@@ -127,6 +114,13 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     },
     gateway.sendTo,
   );
+  const idle = channel ? new IdleService(db, config.channel, rooms, app.log, deps.playlistFetch, deps.idlePlaylist) : undefined;
+  if (channel) {
+    app.log.info(
+      { roomId: channel.roomId, roomCode: channel.roomCode, admins: channel.adminUuids.length, idle: idle?.summary().trackCount },
+      '官方频道已启用',
+    );
+  }
   const social = new SocialService({
     store: new SocialStore(db),
     invites: new InviteStore(config.inviteTtlMs),
@@ -184,7 +178,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     return social.lobby(user.uuid);
   });
 
-  registerBridgeRoutes(app, { auth: bridgeAuth, rooms });
+  registerBridgeRoutes(app, { auth: bridgeAuth, rooms, idle });
 
   registerTestAudioRoutes(app);
 
@@ -206,6 +200,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     async close() {
       if (closed) return;
       closed = true;
+      idle?.close();
       bridge.close();
       gateway.close();
       rooms.close();

@@ -174,6 +174,8 @@
 | `GET /api/v1/bridge/status` | 返回 `BridgeStatus`：`{ officialChannel: BridgeChannelView, listeningPlayers: PlayerListeningView[] }` |
 | `GET /api/v1/bridge/rooms/:roomIdOrCode` | 查询指定房间 `BridgeRoomView`（不存在返回 `404 ROOM_NOT_FOUND`） |
 | `POST /api/v1/bridge/channel/control` | 控制官方频道，请求体 `{ action: "skip" \| "pause" \| "resume", actorName?: string }`（`actorName` ≤ 64 字符）；成功返回 `{ ok: true, action, stateVersion, status, currentTrack }` |
+| `GET /api/v1/bridge/channel/idle-playlist` | 读取官方频道空闲歌单摘要，不访问网易云 |
+| `POST /api/v1/bridge/channel/idle-playlist` | 更新空闲歌单，成功返回同一摘要，见下文 |
 
 展示模型（HTTP 和 WS 复用，UUID 为 32 位小写无横杠）：
 
@@ -185,6 +187,21 @@ BridgeRoomView   = { roomId, roomCode, name, visibility, isOfficial, memberCount
 ```
 
 `currentTrack` 是 `BridgeTrack` 或 `null`；`memberCount` 只计在线成员；`queueLength` 不含正在播放的曲目。频道未启用时保留全部字段：标识/名称和曲目为 `null`，状态 `STOPPED`，计数为 0。roomId 与房间码均不区分大小写。控制未启用的频道返回 404，非法动作返回 400，无曲可恢复返回 409。显式控播可从兜底歌单选曲；无人时自然播完不循环。
+
+#### 官方频道空闲歌单
+
+沿用桥接 Bearer 鉴权，限本同步服的官方频道。POST 只接受下列 JSON 对象之一，禁止字段 `url` 不开放；`source` 是网易云公开歌单链接或数字 ID **字符串**，不是音频地址。
+
+```jsonc
+{ "action": "set", "source": "https://music.163.com/playlist?id=13581860857", "shuffle": false }
+{ "action": "refresh" }
+{ "action": "shuffle", "shuffle": true }
+```
+
+- `set` 拉取指定歌单；`refresh` 重拉当前歌单或重读环境变量指定的文件。两者均可省略布尔值 `shuffle` 以沿用当前模式，首次按服务端配置（默认顺序）。`shuffle` 操作必须指定布尔值，不重拉。
+- GET 与 POST 成功均返回 `{ enabled, name, trackCount, skipped, shuffle, source, sourceId, sourceUrl, updatedAt }`。来源 `"netease"` 返回字符串 ID 和不含分享参数的标准 HTTPS 歌单链接；`"file"` 不暴露路径，ID 和链接为 `null`。时间为 Unix 毫秒（本地文件首次加载或上次更新）；未启用歌单时 `enabled: false`，名称为空，计数为 0，模式为 false，来源字段与时间均为 `null`。计数按最近一次加载统计：`trackCount` 为保留条目数，`skipped` 包括灰歌、缺失及校验失败的条目。
+- 频道关闭返回 `404 CHANNEL_DISABLED`。失败返回 `{ error, message }`：400 参数或来源非法，409 `IDLE_BUSY`（已有更新在途）或 `IDLE_UNAVAILABLE`（无可用来源），422 `IDLE_TOO_LARGE` 或 `IDLE_EMPTY`（后者附 `skipped`），502 拉取失败，504 超时，500 持久化失败。失败不替换原歌单。
+- 不新增 WS 帧。有人且停止时立即按现有队列优先规则起播；播放中或暂停时不切歌。发生播放变化时仍经原频道事件推送。
 
 ### 6.3 WebSocket 增量推送通道（`/bridge/ws?v=1`）
 - 独立于玩家 `/ws`，不占玩家连接数、不触发顶号。入站请求上限 16 KiB，仅支持 UTF-8 JSON 文本帧，信封与玩家通道一致（`{ v: 1, op, reqId?, ts, d }`）。

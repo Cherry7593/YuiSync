@@ -45,6 +45,12 @@ export function openDatabase(path: string): DatabaseSync {
       created_at INTEGER NOT NULL,
       updated_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS channel_idle_playlists (
+      room_id TEXT PRIMARY KEY,
+      source_id TEXT,
+      updated_at INTEGER NOT NULL,
+      playlist TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS blocks (
       blocker_uuid TEXT NOT NULL,
       blocked_uuid TEXT NOT NULL,

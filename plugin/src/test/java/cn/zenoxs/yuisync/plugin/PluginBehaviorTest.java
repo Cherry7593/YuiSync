@@ -121,6 +121,37 @@ class PluginBehaviorTest {
         }
     }
 
+    @Test void idleDefaultsAndCanonicalPlaylistSources() throws Exception {
+        var cfg = new org.bukkit.configuration.file.YamlConfiguration();
+        var defaults = new IdlePlaylistConfig("https://music.163.com/playlist?id=13581860857", false, true);
+        assertEquals(defaults, BridgeConfig.parse(cfg).idlePlaylist());
+        BridgeConfig bundled = BridgeConfig.parse(IdlePlaylistConfig.load(Path.of("src/main/resources/config.yml")));
+        assertEquals(defaults, bundled.idlePlaylist());
+        assertTrue(defaults.shouldSync());
+        for (String key : List.of("idle-loading", "idle-updated", "idle-skipped", "idle-shuffle", "idle-status",
+                "idle-disabled", "idle-error", "idle-usage")) {
+            assertTrue(bundled.messages().containsKey(key));
+            assertEquals(plain(messages.render(key)), plain(new Messages(bundled.messages()).render(key)));
+        }
+        cfg.set("idle-playlist.url", "  ");
+        assertFalse(BridgeConfig.parse(cfg).idlePlaylist().shouldSync());
+        cfg.set("idle-playlist.url", "https://example.com/playlist?id=123");
+        BridgeConfig invalid = BridgeConfig.parse(cfg);
+        assertFalse(invalid.idlePlaylist().shouldSync());
+        assertTrue(invalid.warnings().stream().anyMatch(w -> w.contains("idle-playlist.url")));
+        for (String source : List.of("1", "http://music.163.com/playlist?id=1", "https://music.163.com/#/playlist?id=1&uid=42",
+                "https://y.music.163.com/m/playlist?id=1", "https://music.163.com/m/playlist?share=abc&id=1&from=foo")) {
+            assertEquals("https://music.163.com/playlist?id=1", IdlePlaylistConfig.normalize(source));
+        }
+        assertEquals("https://music.163.com/playlist?id=9007199254740991", IdlePlaylistConfig.normalize("9007199254740991"));
+        for (String source : List.of("", "0", "01", "-2", "1.2", "1e3", "9007199254740992", "10000000000000000",
+                "https://music.163.com.evil/playlist?id=1", "https://bad@music.163.com/playlist?id=1",
+                "https://music.163.com:443/playlist?id=1", "https://music.163.com/playlist?id=1&id=2",
+                "https://music.163.com/#/song?id=1", "https://music.163.com/playlist?uid=1", "ftp://music.163.com/playlist?id=1")) {
+            assertNull(IdlePlaylistConfig.normalize(source), source);
+        }
+    }
+
     @Test void foliaGuard() throws Exception {
         Pattern scheduler = Pattern.compile("(?:([\\w$]+)\\s*)?\\.\\s*getScheduler\\s*\\(\\s*\\)");
         try (var files = Files.walk(Path.of("src/main/java"))) {

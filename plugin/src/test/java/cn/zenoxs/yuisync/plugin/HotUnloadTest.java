@@ -6,6 +6,7 @@ import java.net.URI;
 import java.net.URL;
 import java.net.URLClassLoader;
 import java.nio.file.Path;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 import org.junit.jupiter.api.Test;
@@ -48,6 +49,11 @@ class HotUnloadTest {
                     if (System.nanoTime() > deadline) fail("未收到桥接快照");
                     Thread.sleep(20);
                 }
+                // 异步 HTTP 及摘要反序列化也使用旧加载器，关闭后仍须能回收。
+                var idle = type.getDeclaredMethod("idlePlaylist");
+                idle.setAccessible(true);
+                Object result = ((CompletableFuture<?>) idle.invoke(client)).get(5, TimeUnit.SECONDS);
+                assertSame(loader, result.getClass().getClassLoader());
                 var workers = Thread.getAllStackTraces().keySet().stream()
                         .filter(t -> t.getName().startsWith(SyncBridgeClient.THREAD_NAME_PREFIX)).toList();
                 assertTrue(!workers.isEmpty() && workers.stream().noneMatch(t -> t.getContextClassLoader() == loader),

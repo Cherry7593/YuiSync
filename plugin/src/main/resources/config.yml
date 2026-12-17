@@ -8,6 +8,13 @@ sync-server:
   bridge-token: ""
   auto-push-server-url: true
 
+# 官方频道无人点歌时的空闲歌单；留空 "" 不自动覆盖同步服当前歌单
+idle-playlist:
+  url: "https://music.163.com/playlist?id=13581860857"
+  shuffle: false
+  # 每次桥接连接（含重连、/ysa reload）先比较摘要，仅在不一致时更新
+  auto-sync-on-connect: true
+
 # 官方频道与分享播报
 broadcast:
   enabled: true
@@ -27,4 +34,12 @@ placeholders:
   empty-text: ""
 
 # MiniMessage 文案覆盖（留空使用内置默认）
-messages: {}
+messages:
+  idle-loading: "正在拉取并同步服务器空闲歌单，请稍候…"
+  idle-updated: "已更新服务器空闲歌单为「<name>」（共 <count> 首，<mode>）"
+  idle-skipped: "，已自动跳过 <skipped> 首不可播曲目"
+  idle-shuffle: "已将服务器空闲歌单切换为<mode>"
+  idle-status: "当前服务器空闲歌单：「<name>」｜ 共 <count> 首 ｜ <mode> ｜ 来源：<source>"
+  idle-disabled: "当前服务器未启用空闲歌单"
+  idle-error: "更新空闲歌单失败：<reason>"
+  idle-usage: "用法：/ysa idle <status|set <网易云歌单链接或ID>|reload|shuffle <on|off>>"

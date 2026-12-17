@@ -230,8 +230,9 @@ class SyncBridgeClientIntegrationTest {
     @Test
     void reconnectsAfterServerRestartWithFreshCaches() throws Exception {
         SyncBridgeClient client = newClient(SyncServerProcess.TOKEN, announced::add);
-        client.start();
-        await("首次连接", client::connected);
+        var snapshots = new CopyOnWriteArrayList<SyncBridgeClient>();
+        client.start(snapshots::add);
+        await("首次连接", () -> client.connected() && snapshots.size() == 1);
         SimulatedPlayer alice = player("Alice");
         alice.requestOk("ROOM_JOIN", SimulatedPlayer.obj("roomCode", "SERVER"));
         await("播报 idle-1", () -> announced.size() == 1);
@@ -249,7 +250,8 @@ class SyncBridgeClientIntegrationTest {
 
         // 同端口重启：自动重连并以新快照重建缓存。
         server.start();
-        await("自动重连", client::connected);
+        await("自动重连", () -> client.connected() && snapshots.size() == 2);
+        assertEquals(List.of(client, client), snapshots);
         JsonObject ch = client.channel();
         assertEquals("STOPPED", path(ch, "status"));
         assertEquals(0, intPath(ch, "memberCount"));
@@ -274,6 +276,22 @@ class SyncBridgeClientIntegrationTest {
     }
 
     @Test
+    void filePlaylistUsesAuthenticatedBridgeAndCanChangeMode() throws Exception {
+        SyncBridgeClient client = newClient(SyncServerProcess.TOKEN, announced::add);
+        client.start();
+        await("连接", client::connected);
+        IdlePlaylist playlist = client.idlePlaylist().get(5, TimeUnit.SECONDS);
+        assertTrue(playlist.enabled());
+        assertEquals("插件桥接集成测试兜底歌单", playlist.name());
+        assertEquals(3, playlist.trackCount());
+        assertNull(playlist.url());
+        assertFalse(playlist.shuffle());
+        assertTrue(client.shuffleIdlePlaylist(true).get(5, TimeUnit.SECONDS).shuffle());
+        assertTrue(client.idlePlaylist().get(5, TimeUnit.SECONDS).shuffle());
+        assertEquals(playlist, client.refreshIdlePlaylist(false).get(5, TimeUnit.SECONDS));
+    }
+
+    @Test
     void wrongTokenNeverConnectsAndHttpFailsWith401() throws Exception {
         SyncBridgeClient client = newClient("definitely-not-the-bridge-token", announced::add);
         client.start();
@@ -286,6 +304,8 @@ class SyncBridgeClientIntegrationTest {
         assertEquals(401, http.status());
         assertEquals("UNAUTHORIZED", http.errorCode());
         assertEquals(401, assertInstanceOf(SyncBridgeClient.BridgeHttpException.class, failure(client.room("SERVER"))).status());
+        assertEquals(401, assertInstanceOf(SyncBridgeClient.BridgeHttpException.class, failure(client.idlePlaylist())).status());
+        assertEquals(401, assertInstanceOf(SyncBridgeClient.BridgeHttpException.class, failure(client.shuffleIdlePlaylist(true))).status());
 
         client.close();
         awaitNoBridgeThreads();
@@ -317,6 +337,7 @@ class SyncBridgeClientIntegrationTest {
         assertNull(client.channel());
         assertNull(client.listening(alice.uuid()));
         assertInstanceOf(IllegalStateException.class, failure(client.room("SERVER")));
+        assertInstanceOf(IllegalStateException.class, failure(client.idlePlaylist()));
         assertInstanceOf(IllegalStateException.class, failure(client.control("skip", null)));
         assertThrows(IllegalStateException.class, client::start);
 

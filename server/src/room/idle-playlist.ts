@@ -32,13 +32,14 @@ export interface ParsedIdlePlaylist {
 const NOOP_LOGGER: IdleLogger = { info: () => undefined, warn: () => undefined };
 const MAX_ARTISTS = 10;
 /** 兜底歌单最多读取的曲目数，防止误配超大文件吃内存。 */
-const MAX_TRACKS = 5000;
+export const MAX_TRACKS = 5000;
 
 /** 解析已 JSON.parse 的歌单对象；格式整体不对时抛错，单条坏条目跳过。 */
 export function parseIdlePlaylist(raw: unknown, log: IdleLogger = NOOP_LOGGER): ParsedIdlePlaylist {
   if (!isObject(raw)) throw new Error('歌单文件顶层必须是对象');
   if (!Array.isArray(raw.tracks)) throw new Error('歌单文件缺少 tracks 数组');
-  const name = typeof raw.name === 'string' && raw.name.trim() ? raw.name.trim().slice(0, 64) : '兜底歌单';
+  const label = typeof raw.name === 'string' ? raw.name.replace(/[\u0000-\u001f\u007f]/g, '').trim() : '';
+  const name = label && !findForbiddenContent(label) && !label.includes('://') ? label.slice(0, 64) : '兜底歌单';
   const cursor = typeof raw.cursor === 'number' && Number.isInteger(raw.cursor) && raw.cursor >= 0 ? raw.cursor : 0;
 
   const tracks: TrackRef[] = [];
@@ -137,32 +138,51 @@ function splitArtists(v: unknown): unknown {
  */
 export class IdlePlaylist {
   readonly name: string;
+  readonly skipped: number;
   private readonly tracks: readonly TrackRef[];
   private order: number[] = [];
   private pos = 0;
-  private last = -1;
+  private last: number;
+  private readonly startIndex: number;
   private readonly random: () => number;
 
   constructor(
     tracks: readonly TrackRef[],
     readonly shuffle: boolean,
-    opts: { name?: string; startIndex?: number; random?: () => number } = {},
+    opts: { name?: string; skipped?: number; startIndex?: number; last?: number; random?: () => number } = {},
   ) {
     if (tracks.length === 0) throw new Error('兜底歌单至少需要 1 首曲目');
     this.tracks = tracks.map((t) => ({ ...t, artists: [...t.artists] }));
     this.name = opts.name ?? '兜底歌单';
+    this.skipped = opts.skipped ?? 0;
     this.random = opts.random ?? Math.random;
+    this.last = opts.last ?? -1;
+    this.startIndex = opts.startIndex ?? 0;
     if (shuffle) {
       this.reshuffle();
     } else {
       this.order = this.tracks.map((_, i) => i);
-      const start = opts.startIndex ?? 0;
+      const start = this.last >= 0 ? this.last + 1 : this.startIndex;
       this.pos = start >= 0 && start < this.tracks.length ? start : 0;
     }
   }
 
   get size(): number {
     return this.tracks.length;
+  }
+
+  /** 持久化白名单元数据，不保存随机顺序或运行中的播放进度。 */
+  serialize(): string {
+    return JSON.stringify({
+      name: this.name, tracks: this.tracks, skipped: this.skipped, shuffle: this.shuffle, cursor: this.startIndex,
+    });
+  }
+
+  withShuffle(shuffle: boolean): IdlePlaylist {
+    if (shuffle === this.shuffle) return this;
+    return new IdlePlaylist(this.tracks, shuffle, {
+      name: this.name, skipped: this.skipped, startIndex: this.startIndex, last: this.last, random: this.random,
+    });
   }
 
   /** 取下一首（返回副本）。 */
@@ -217,8 +237,9 @@ export function loadIdlePlaylist(
   try {
     // 兼容带 UTF-8 BOM 的文件。
     parsed = parseIdlePlaylist(JSON.parse(text.replace(/^\uFEFF/, '')), log);
-  } catch (err) {
-    log.warn({ path, err: (err as Error).message }, '兜底歌单文件格式错误，已禁用兜底播放');
+  } catch {
+    // JSON 解析异常可能带原文片段，不写入日志。
+    log.warn({ path }, '兜底歌单文件格式错误，已禁用兜底播放');
     return null;
   }
   if (!parsed.enabled) {
@@ -236,6 +257,7 @@ export function loadIdlePlaylist(
   );
   return new IdlePlaylist(parsed.tracks, shuffle, {
     name: parsed.name,
+    skipped: parsed.skipped,
     startIndex: parsed.startIndex,
     ...(opts.random ? { random: opts.random } : {}),
   });

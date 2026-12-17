@@ -39,6 +39,7 @@ import java.util.logging.Logger;
  *       之后按 {@code BRIDGE_CHANNEL_TRACK} / {@code BRIDGE_PLAYER_LISTENING} 增量维护本地缓存；
  *       断线指数退避重连，重连后以新快照整体替换缓存。</li>
  *   <li>{@code GET /api/v1/bridge/rooms/:roomIdOrCode}、{@code POST /api/v1/bridge/channel/control}：异步 HTTP。</li>
+ *   <li>{@code GET/POST /api/v1/bridge/channel/idle-playlist}：查询或更新空闲歌单，更新超时 65 秒。</li>
  * </ul>
  *
  * <p>线程模型：所有网络 I/O 与回调都跑在本实例私有的守护线程池里（线程名前缀 {@value #THREAD_NAME_PREFIX}），
@@ -62,6 +63,8 @@ public final class SyncBridgeClient implements AutoCloseable {
     private static final int MAX_MESSAGE_CHARS = 4 * 1024 * 1024;
     private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(10);
     private static final Duration REQUEST_TIMEOUT = Duration.ofSeconds(10);
+    private static final Duration IDLE_UPDATE_TIMEOUT = Duration.ofSeconds(65);
+    private static final String IDLE_PATH = "/api/v1/bridge/channel/idle-playlist";
     private static final Duration CLOSE_WAIT = Duration.ofSeconds(2);
 
     private final String httpBase;
@@ -75,6 +78,7 @@ public final class SyncBridgeClient implements AutoCloseable {
 
     private final Object lock = new Object();
     // ---- 以下字段受 lock 保护 ----
+    private Consumer<SyncBridgeClient> onConnected;
     private boolean started;
     private boolean closedLocked;
     /** 连接代次：每次发起连接 / 判定断线都会自增，旧连接的迟到事件据此丢弃。 */
@@ -137,9 +141,15 @@ public final class SyncBridgeClient implements AutoCloseable {
 
     /** 启动后台连接（幂等，非阻塞）。已关闭的实例不可再启动。 */
     public void start() {
+        start(ignored -> {});
+    }
+
+    /** 仅在每次连接的第一个已认证快照后回调，包括自动重连。 */
+    void start(Consumer<SyncBridgeClient> onConnected) {
         synchronized (lock) {
             if (closedLocked) throw new IllegalStateException("SyncBridgeClient 已关闭");
             if (started) return;
+            this.onConnected = Objects.requireNonNull(onConnected);
             started = true;
             // JDK Cleaner 持有 HttpClientImpl 及其 executor，工厂若捕获 this 会反向保活
             // HttpClientFacade 本身，导致 Cleaner 永远无法清理，连带旧插件加载器一起泄漏。
@@ -173,6 +183,7 @@ public final class SyncBridgeClient implements AutoCloseable {
         synchronized (lock) {
             if (closedLocked) return;
             closedLocked = true;
+            onConnected = null;
             closed = true;
             generation++;
             ws = socket;
@@ -280,7 +291,47 @@ public final class SyncBridgeClient implements AutoCloseable {
         return send(b, false);
     }
 
+    CompletableFuture<IdlePlaylist> idlePlaylist() {
+        return send(HttpRequest.newBuilder(URI.create(httpBase + IDLE_PATH)).GET(), false)
+                .thenApply(IdlePlaylist::parse);
+    }
+
+    CompletableFuture<IdlePlaylist> setIdlePlaylist(String source, boolean shuffle) {
+        String url = IdlePlaylistConfig.normalize(source);
+        if (url == null) return CompletableFuture.failedFuture(new IllegalArgumentException(IdlePlaylistConfig.INVALID_SOURCE));
+        return updateIdle("set", url, shuffle);
+    }
+
+    CompletableFuture<IdlePlaylist> shuffleIdlePlaylist(boolean shuffle) {
+        return updateIdle("shuffle", null, shuffle);
+    }
+
+    CompletableFuture<IdlePlaylist> refreshIdlePlaylist(boolean shuffle) {
+        return updateIdle("refresh", null, shuffle);
+    }
+
+    private CompletableFuture<IdlePlaylist> updateIdle(String action, String url, boolean shuffle) {
+        JsonObject body = new JsonObject();
+        body.addProperty("action", action);
+        if (url != null) body.addProperty("source", url);
+        body.addProperty("shuffle", shuffle);
+        HttpRequest.Builder request = HttpRequest.newBuilder(URI.create(httpBase + IDLE_PATH))
+                .header("Content-Type", "application/json")
+                .POST(HttpRequest.BodyPublishers.ofString(body.toString(), StandardCharsets.UTF_8));
+        return send(request, false, IDLE_UPDATE_TIMEOUT).thenApply(json -> {
+            IdlePlaylist result = IdlePlaylist.parse(json);
+            if (!result.enabled() || result.shuffle() != shuffle || (url != null && !url.equals(result.url()))) {
+                throw new BridgeHttpException(200, "BAD_RESPONSE", "同步服返回的空闲歌单与请求不一致");
+            }
+            return result;
+        });
+    }
+
     private CompletableFuture<JsonObject> send(HttpRequest.Builder builder, boolean nullOn404) {
+        return send(builder, nullOn404, REQUEST_TIMEOUT);
+    }
+
+    private CompletableFuture<JsonObject> send(HttpRequest.Builder builder, boolean nullOn404, Duration timeout) {
         HttpClient h;
         synchronized (lock) {
             if (closedLocked) return CompletableFuture.failedFuture(new IllegalStateException("SyncBridgeClient 已关闭"));
@@ -290,7 +341,7 @@ public final class SyncBridgeClient implements AutoCloseable {
         HttpRequest req = builder
                 .header("Authorization", authHeader)
                 .header("Accept", "application/json")
-                .timeout(REQUEST_TIMEOUT)
+                .timeout(timeout)
                 .build();
         try {
             return h.sendAsync(req, HttpResponse.BodyHandlers.ofString(StandardCharsets.UTF_8))
@@ -423,10 +474,14 @@ public final class SyncBridgeClient implements AutoCloseable {
         JsonObject d = obj(frame, "d");
         if (!frame.has("v") || !new com.google.gson.JsonPrimitive(1).equals(frame.get("v")) || op == null || d == null) return;
         JsonObject announce = null;
+        Consumer<SyncBridgeClient> ready = null;
         synchronized (lock) {
             if (closedLocked || gen != generation) return;
             switch (op) {
-                case "BRIDGE_SNAPSHOT" -> applySnapshotLocked(d);
+                case "BRIDGE_SNAPSHOT" -> {
+                    if (!connected) ready = onConnected;
+                    applySnapshotLocked(d);
+                }
                 case "BRIDGE_CHANNEL_TRACK" -> {
                     if (connected) announce = applyChannelLocked(d);
                 }
@@ -435,6 +490,13 @@ public final class SyncBridgeClient implements AutoCloseable {
                 }
                 case "ERROR" -> LOG.warning("YuiSync 同步服桥接错误: " + str(d, "code") + " " + str(d, "message"));
                 default -> LOG.fine("忽略未知桥接操作: " + op);
+            }
+        }
+        if (ready != null) {
+            try {
+                ready.accept(this);
+            } catch (RuntimeException e) {
+                LOG.log(Level.WARNING, "桥接连接回调异常", e);
             }
         }
         if (announce != null) {

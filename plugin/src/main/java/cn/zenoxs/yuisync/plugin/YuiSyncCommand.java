@@ -15,7 +15,7 @@ import org.bukkit.entity.Player;
  * 两个独立命令共用的执行器：
  * <ul>
  *   <li>{@code /yuisync join <idOrCode>|share|mute}：无权限要求，仅玩家可用。</li>
- *   <li>{@code /yuisyncadmin}（别名 {@code /ysa}）{@code skip|pause|resume|status|reload|version}：
+ *   <li>{@code /yuisyncadmin}（别名 {@code /ysa}）{@code skip|pause|resume|status|idle|reload|version}：
  *       需要 {@value #ADMIN_PERMISSION}，控制台与玩家均可用。</li>
  * </ul>
  * 参数错误时返回 false，由 Bukkit 显示 plugin.yml 中的 usage。
@@ -23,7 +23,7 @@ import org.bukkit.entity.Player;
 final class YuiSyncCommand implements CommandExecutor, TabCompleter {
     static final String ADMIN_PERMISSION = "yuisync.admin";
     private static final List<String> PLAYER_SUBS = List.of("join", "share", "mute");
-    private static final List<String> ADMIN_SUBS = List.of("skip", "pause", "resume", "status", "reload", "version");
+    private static final List<String> ADMIN_SUBS = List.of("skip", "pause", "resume", "status", "idle", "reload", "version");
 
     private final YuiSyncPlugin plugin;
     private final boolean admin;
@@ -144,7 +144,13 @@ final class YuiSyncCommand implements CommandExecutor, TabCompleter {
     // /yuisyncadmin（/ysa）
 
     private boolean onAdmin(CommandSender s, String[] args) {
-        if (!s.hasPermission(ADMIN_PERMISSION)) {
+        boolean authorized = s.hasPermission(ADMIN_PERMISSION);
+        if (args.length > 0 && args[0].equalsIgnoreCase("idle")) {
+            IdleCommand.execute(authorized, args, plugin.onlineBridge(), plugin.idlePlaylists(), plugin.messages(),
+                    line -> plugin.send(s, line));
+            return true;
+        }
+        if (!authorized) {
             plugin.send(s, plugin.messages().render("denied"));
             return true;
         }
@@ -153,12 +159,7 @@ final class YuiSyncCommand implements CommandExecutor, TabCompleter {
         switch (sub) {
             case "skip", "pause", "resume" -> control(s, sub);
             case "status" -> status(s);
-            case "reload" -> {
-                org.bukkit.Bukkit.getGlobalRegionScheduler().run(plugin, task -> {
-                    plugin.reload();
-                    plugin.send(s, plugin.messages().render("reload"));
-                });
-            }
+            case "reload" -> plugin.reload(s);
             case "version" -> version(s);
             default -> {
                 return false;
@@ -225,16 +226,18 @@ final class YuiSyncCommand implements CommandExecutor, TabCompleter {
 
     @Override
     public List<String> onTabComplete(CommandSender s, Command c, String alias, String[] args) {
-        if (args.length != 1) return List.of();
+        if (args.length == 0) return List.of();
         List<String> subs;
         if (admin) {
             if (!s.hasPermission(ADMIN_PERMISSION)) return List.of();
-            subs = ADMIN_SUBS;
+            if (args.length == 1) subs = ADMIN_SUBS;
+            else if (args[0].equalsIgnoreCase("idle")) subs = IdleCommand.completions(args);
+            else return List.of();
         } else {
-            if (!(s instanceof Player)) return List.of();
+            if (!(s instanceof Player) || args.length != 1) return List.of();
             subs = PLAYER_SUBS;
         }
-        String prefix = args[0].toLowerCase(Locale.ROOT);
+        String prefix = args[args.length - 1].toLowerCase(Locale.ROOT);
         return subs.stream().filter(x -> x.startsWith(prefix)).toList();
     }
 }
