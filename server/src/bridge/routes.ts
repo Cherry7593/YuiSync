@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { findForbiddenContent, isObject, ProtocolError } from '../protocol.js';
+import { IdleError, type IdleService } from '../room/idle-service.js';
 import type { OfficialControlAction, RoomManager } from '../room/room-manager.js';
 import { bearerToken, type BridgeAuth } from './auth.js';
 import { bridgeStatus, roomView, trackView } from './views.js';
@@ -7,6 +8,7 @@ import { bridgeStatus, roomView, trackView } from './views.js';
 export interface BridgeRouteDeps {
   auth: BridgeAuth;
   rooms: RoomManager;
+  idle: IdleService | undefined;
 }
 
 const ACTIONS: readonly OfficialControlAction[] = ['skip', 'pause', 'resume'];
@@ -16,7 +18,7 @@ const ACTIONS: readonly OfficialControlAction[] = ['skip', 'pause', 'resume'];
  * 未配置令牌时一律 503；令牌错误 401；同一 IP 鉴权失败过多 429。
  */
 export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps): void {
-  const { auth, rooms } = deps;
+  const { auth, rooms, idle } = deps;
 
   // onRequest 在解析请求体之前执行：未授权请求不会触发 JSON 解析。
   const guard = async (req: FastifyRequest, reply: FastifyReply) => {
@@ -48,9 +50,43 @@ export function registerBridgeRoutes(app: FastifyInstance, deps: BridgeRouteDeps
     },
   );
 
+  const idlePath = '/api/v1/bridge/channel/idle-playlist';
+  const disabled = { error: 'CHANNEL_DISABLED', message: '官方频道未启用' };
+  app.get(idlePath, { onRequest: guard }, async (_req, reply) =>
+    idle ? idle.summary() : reply.code(404).send(disabled));
+
+  app.post(idlePath, { onRequest: guard }, async (req, reply) => {
+    if (!idle) return reply.code(404).send(disabled);
+    const body = req.body;
+    if (findForbiddenContent(body)) {
+      return reply.code(400).send({ error: 'FORBIDDEN_PAYLOAD', message: '请求体包含禁止内容' });
+    }
+    if (!isObject(body) || Object.keys(body).some((key) => !['action', 'source', 'shuffle'].includes(key))
+        || (body.shuffle !== undefined && typeof body.shuffle !== 'boolean')) {
+      return reply.code(400).send({ error: 'INVALID_REQUEST', message: '请求参数不合法' });
+    }
+    const { action, source, shuffle } = body;
+    // 客户端卸载或代理断开时，取消仍在等待上游的更新，避免迟到的写入。
+    const client = new AbortController();
+    reply.raw.once('close', () => client.abort());
+    try {
+      if (action === 'set' && typeof source === 'string') return await idle.update({ action, source, shuffle }, client.signal);
+      if (action === 'refresh' && source === undefined) return await idle.update({ action, shuffle }, client.signal);
+      if (action === 'shuffle' && source === undefined && shuffle !== undefined) {
+        return await idle.update({ action, shuffle }, client.signal);
+      }
+      return reply.code(400).send({ error: 'INVALID_REQUEST', message: '请检查 action、source 和 shuffle 参数' });
+    } catch (err) {
+      if (err instanceof IdleError) {
+        return reply.code(err.status).send({ error: err.code, message: err.message, skipped: err.skipped });
+      }
+      throw err;
+    }
+  });
+
   app.post('/api/v1/bridge/channel/control', { onRequest: guard }, async (req, reply) => {
     if (!rooms.officialRoom()) {
-      return reply.code(404).send({ error: 'CHANNEL_DISABLED', message: '官方频道未启用' });
+      return reply.code(404).send(disabled);
     }
     const body = req.body;
     if (!isObject(body)) {

@@ -41,7 +41,8 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     /** 玩家 → 最近一次分享的 nanoTime。 */
     private final Cooldowns shares = new Cooldowns(System::nanoTime);
     private volatile PlayerTasks playerTasks;
-    private boolean stopping; // configLock 保护
+    private boolean stopping, reloading; // configLock 保护
+    private volatile IdlePlaylistManager idlePlaylists;
     /** 正在后台关闭的旧桥接（reload 时异步关，onDisable 兜底同步关）。 */
     private final Set<SyncBridgeClient> retiringBridges = ConcurrentHashMap.newKeySet();
     /** 上次官方频道播报的 nanoTime；0 表示从未播报。 */
@@ -57,9 +58,9 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
 
     @Override
     public void onEnable() {
-        synchronized (configLock) { stopping = false; }
+        synchronized (configLock) { stopping = reloading = false; }
         playerTasks = new PlayerTasks(this);
-        saveDefaultConfig();
+        idlePlaylists = new IdlePlaylistManager(getDataFolder().toPath().resolve("config.yml"), getLogger());
         try {
             muteStore = new MuteStore(getDataFolder().toPath().resolve(MUTE_FILE));
         } catch (IOException e) {
@@ -82,8 +83,7 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
             }
         }
 
-        applyConfig();
-        resendHelloToOnlinePlayers();
+        reload(null); // 首次生成配置和后续重载共用后台单写线程
     }
 
     private void registerCommand(String name, YuiSyncCommand handler) {
@@ -99,6 +99,7 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     @Override
     public void onDisable() {
         synchronized (configLock) { stopping = true; }
+        if (idlePlaylists != null) idlePlaylists.close();
         PlayerTasks tasks = playerTasks;
         if (tasks != null) tasks.close();
         Object handle = placeholderHandle;
@@ -145,14 +146,31 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     // ---- 配置 / 热加载 ----
 
     /** 重新读取 config.yml 并应用；保留 Mod 玩家集合，给在线玩家重发握手。 */
-    void reload() {
-        reloadConfig();
-        applyConfig();
-        resendHelloToOnlinePlayers();
+    void reload(CommandSender sender) {
+        synchronized (configLock) {
+            if (stopping || reloading) return;
+            reloading = true;
+            idlePlaylists.reload(sender == null ? this::saveDefaultConfig : null, cfg -> {
+                if (!isEnabled()) return;
+                Bukkit.getGlobalRegionScheduler().run(this, task -> {
+                    try {
+                        synchronized (configLock) { if (stopping) return; }
+                        if (cfg == null) {
+                            if (sender != null) send(sender, Component.text("无法重载 config.yml，保留现有配置"));
+                            return;
+                        }
+                        applyConfig(cfg);
+                        resendHelloToOnlinePlayers();
+                        if (sender != null) send(sender, messages.render("reload"));
+                    } finally {
+                        synchronized (configLock) { reloading = false; }
+                    }
+                });
+            });
+        }
     }
 
-    private void applyConfig() {
-        BridgeConfig cfg = BridgeConfig.parse(getConfig());
+    private void applyConfig(BridgeConfig cfg) {
         for (String w : cfg.warnings()) getLogger().warning(w);
         SyncBridgeClient retired = null;
         synchronized (configLock) {
@@ -169,13 +187,20 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     }
 
     private SyncBridgeClient startBridge(BridgeConfig target) {
+        SyncBridgeClient client = null;
         try {
-            SyncBridgeClient client = new SyncBridgeClient(target.internalUri(), target.bridgeToken(), ch -> {
+            client = new SyncBridgeClient(target.internalUri(), target.bridgeToken(), ch -> {
                 if (config == target) onChannel(ch);
             });
-            client.start();
+            idlePlaylists.bind(client, target.idlePlaylist());
+            client.start(idlePlaylists::connected);
             return client;
         } catch (RuntimeException e) {
+            idlePlaylists.bind(null, target.idlePlaylist());
+            if (client != null) {
+                retiringBridges.add(client);
+                retireAsync(client);
+            }
             getLogger().severe("启动同步服桥接失败: " + e.getMessage());
             return null;
         }
@@ -213,6 +238,10 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     SyncBridgeClient onlineBridge() {
         SyncBridgeClient b = bridge;
         return b != null && b.connected() ? b : null;
+    }
+
+    IdlePlaylistManager idlePlaylists() {
+        return idlePlaylists;
     }
 
     Messages messages() {

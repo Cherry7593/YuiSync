@@ -13,7 +13,7 @@ commands:
     description: 管理 YuiSync 官方频道与同步服桥接
     aliases: [ysa]
     permission: yuisync.admin
-    usage: /yuisyncadmin <skip|pause|resume|status|reload|version>
+    usage: /yuisyncadmin <skip|pause|resume|status|idle|reload|version>
 permissions:
   yuisync.admin:
     description: 允许管理 YuiSync 频道与桥接配置

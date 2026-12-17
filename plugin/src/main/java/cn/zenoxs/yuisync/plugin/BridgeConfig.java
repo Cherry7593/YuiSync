@@ -19,6 +19,7 @@ import org.bukkit.configuration.file.FileConfiguration;
  * @param internalUri        插件连接同步服的地址（留空复用 publicUrl）；无效时为 null
  * @param bridgeToken        桥接令牌；为空则不连桥接
  * @param autoPushServerUrl  玩家进服后是否自动推送 SERVER_HELLO
+ * @param idlePlaylist       空闲歌单来源和自动同步策略
  * @param broadcastEnabled   是否开启频道切歌 / 分享播报
  * @param includeIdleTracks  是否播报兜底歌单曲目
  * @param channelCooldownSeconds 频道播报全局冷却（秒）
@@ -33,6 +34,7 @@ record BridgeConfig(
         URI internalUri,
         String bridgeToken,
         boolean autoPushServerUrl,
+        IdlePlaylistConfig idlePlaylist,
         boolean broadcastEnabled,
         boolean includeIdleTracks,
         long channelCooldownSeconds,
@@ -122,7 +124,7 @@ record BridgeConfig(
         String emptyText = c.getString("placeholders.empty-text", "");
         if (emptyText == null) emptyText = "";
 
-        return new BridgeConfig(publicUrl, internalUri, token, autoPush, broadcast, idle,
+        return new BridgeConfig(publicUrl, internalUri, token, autoPush, IdlePlaylistConfig.parse(c, warnings), broadcast, idle,
                 channelCd, shareCd, downloadUrl, emptyText, readMessages(c), List.copyOf(warnings));
     }
 

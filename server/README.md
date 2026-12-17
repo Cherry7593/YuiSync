@@ -53,6 +53,7 @@ compose 默认只把端口发布到本机回环；公网部署请在前面放 HT
 | GET | `/api/v1/bridge/status` | MC 插件桥接（需桥接令牌，见下文「MC 服务端插件桥接」） |
 | GET | `/api/v1/bridge/rooms/:roomIdOrCode` | 同上：按 roomId / 房间码查房间摘要 |
 | POST | `/api/v1/bridge/channel/control` | 同上：管理员级控制官方频道 |
+| GET / POST | `/api/v1/bridge/channel/idle-playlist` | 同上：查询 / 设置 / 刷新官方频道空闲歌单或切换播放模式 |
 | GET | `/api/v1/test-audio` | 测试曲目清单（可直接作为 `TrackRef`，`source: "test"`） |
 | GET/HEAD | `/api/v1/test-audio/:trackId` | `tone-a` / `tone-b` / `tone-c`，默认 120s，`?durationSec=1..600`。16-bit PCM 单声道 22050Hz WAV；每 500ms 换一个音符，每整秒开头 30ms 高音标记，便于对比同步误差。支持单段 `Range`（206 / 416）与 `If-Range` |
 
@@ -81,7 +82,7 @@ compose 默认只把端口发布到本机回环；公网部署请在前面放 HT
 | `YUISYNC_CHANNEL_ID` / `YUISYNC_CHANNEL_CODE` / `YUISYNC_CHANNEL_NAME` | `server-channel` / `SERVER` / `服务器频道` | 房间码为大写 4–12 位字母数字 |
 | `YUISYNC_CHANNEL_MAX_MEMBERS` | `200` | 频道人数上限（独立于 `YUISYNC_MAX_ROOM_MEMBERS`） |
 | `YUISYNC_CHANNEL_MAX_QUEUE_PER_MEMBER` | `3` | 非管理员同时排队条数，`0` 不限 |
-| `YUISYNC_CHANNEL_IDLE_PLAYLIST_PATH` | 空 | 兜底歌单 JSON 路径，空表示不启用 |
+| `YUISYNC_CHANNEL_IDLE_PLAYLIST_PATH` | 空 | 兜底歌单 JSON 路径；未热更新且路径为空时不启用 |
 | `YUISYNC_CHANNEL_IDLE_SHUFFLE` | 空 | 覆盖歌单文件的 `shuffle`；空则按文件（默认顺序） |
 | `YUISYNC_CHANNEL_IDLE_REQUESTER` | `服务器歌单` | 兜底曲目显示的「点歌人」 |
 | `YUISYNC_ADMIN_UUIDS` | 空 | 频道管理员，逗号分隔的 Minecraft UUID（带不带连字符均可，内部规范为 32 位小写） |
@@ -96,6 +97,22 @@ compose 默认只把端口发布到本机回环；公网部署请在前面放 HT
 - 启动即注册，`isOfficial: true`、`visibility: PUBLIC`、`hostUuid: ""`；永不因空房回收，成员进出不抢房主；不受好友 / 拉黑访问控制；大厅与公开列表永远置顶。
 - 普通成员可点歌、撤回自己的待播、投票切歌；控播、删他人待播、改频道名 / 点歌权限只归管理员（不可改为非 `PUBLIC`，不可开启 `membersCanControl`）。
 - 空闲兜底：有人且空闲时自动播歌单下一首（`isIdle: true`、`addedByUuid: "system:idle"`）；玩家待播优先（不打断正在播的兜底曲）；完全没人时当前曲播完即停（暂停中则立即停），不空转，下一位玩家进来再起播。断线宽限期内的成员算「有人」。
+
+### 从网易云热更新空闲歌单
+
+启用官方频道和桥接后，Paper/Folia 插件默认自动同步 [公开歌单 13581860857](https://music.163.com/playlist?id=13581860857)，按顺序播放。**保留现有文件或脚本管理的歌单时**，将插件 `idle-playlist.url` 设为 `""` 或关闭 `auto-sync-on-connect`。同步服不会在启动时主动访问网易云。一个同步服实例只有一个官方频道，共用该频道的插件也共用歌单；不同游戏服要独立管理，请分别配置同步服实例。
+
+运维脚本可直接使用同一接口，例如（令牌通过环境注入，仅在可信内网或 HTTPS 使用）：
+
+```sh
+endpoint="http://127.0.0.1:8787/api/v1/bridge/channel/idle-playlist"
+curl -fsS -H "Authorization: Bearer $YUISYNC_BRIDGE_TOKEN" "$endpoint"
+curl -fsS -H "Authorization: Bearer $YUISYNC_BRIDGE_TOKEN" --json '{"action":"set","source":"13581860857","shuffle":false}' "$endpoint"
+```
+
+- 另可 POST `{"action":"shuffle","shuffle":true}`（不重拉）或 `{"action":"refresh"}`（重拉当前来源）。返回歌单名、模式、来源、更新时间及保留 / 跳过数量；详见 [桥接协议 §6.2](../docs/PROTOCOL.md#62-http-接口)。
+- 仅提取数字 ID，支持网易云 `/playlist?id=…`、`/#/playlist?id=…`、`/m/playlist?id=…` 和额外分享参数。固定请求网易云公开元数据接口，不带 Cookie，不跟随跳转，不请求音频。按 `trackIds` 顺序每批最多 100 首，超过 5000 首整单拒绝；单请求 10 秒、总计 60 秒，每次响应上限 8 MiB。灰歌（`st < 0`）、缺失和不合规条目计入 `skipped`。客户端仍须自行取得合法播放权限。
+- 成功后按 `YUISYNC_CHANNEL_ID` 将最近一次白名单元数据和模式写入同步服 SQLite，再热替换；不打断当前播放或暂停，不影响玩家队列。失败保留旧歌单。重启优先从数据库恢复，未更新或快照损坏时回退到环境变量文件。文件来源更新后如需读取文件变动，请主动 `refresh`，不会回写原文件。
 
 ### 兜底歌单文件
 
