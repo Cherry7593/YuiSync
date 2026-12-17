@@ -1,6 +1,6 @@
 {
   "name": "yuisync-server",
-  "version": "0.1.4",
+  "version": "0.1.6",
   "private": true,
   "description": "YuiSync 独立音乐同步服务端（阶段三原型）",
   "license": "UNLICENSED",
