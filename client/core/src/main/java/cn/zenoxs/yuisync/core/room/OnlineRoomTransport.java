@@ -57,6 +57,8 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
     private volatile Consumer<RoomSnapshot> sink = s -> {
     };
     private volatile RoomSnapshot current;
+    private long generation;
+    private volatile long readyGeneration;
     private record HealthReport(String roomId, String itemId, PlaybackHealth health) {}
     private volatile HealthReport lastHealth;
     private final AtomicLong staleDropped = new AtomicLong();
@@ -77,6 +79,11 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
 
     public SyncConnection connection() {
         return conn;
+    }
+
+    /** 每次鉴权并完成可能的 ROOM_RESUME 后递增，0 表示尚未就绪。 */
+    public long readyGeneration() {
+        return readyGeneration;
     }
 
     /** 被丢弃的过期帧计数（诊断 / 测试用）。 */
@@ -387,6 +394,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         RoomSnapshot cur = current;
         String roomId = cur != null ? cur.roomId() : Protocol.str(authOk, "currentRoomId");
         if (roomId == null) {
+            readyGeneration = ++generation;
             if (reconnect) events.notice("已重新连接同步服");
             return;
         }
@@ -395,12 +403,10 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         d.addProperty("lastStateVersion", cur == null ? 0 : cur.timeline().stateVersion());
         lastHealth = null;
         conn.request(Protocol.ROOM_RESUME, d, f -> applySnapshot(f.d())).whenComplete((s, e) -> {
+            Throwable c = cause(e);
             if (e == null) {
                 if (reconnect) events.notice("已重新连接同步服，房间 " + s.roomCode() + " 状态已追上");
-                return;
-            }
-            Throwable c = cause(e);
-            if (c instanceof SyncException se && ("NOT_MEMBER".equals(se.code()) || "ROOM_NOT_FOUND".equals(se.code()))) {
+            } else if (c instanceof SyncException se && ("NOT_MEMBER".equals(se.code()) || "ROOM_NOT_FOUND".equals(se.code()))) {
                 RoomSnapshot last = current;
                 current = null;
                 lastHealth = null;
@@ -410,11 +416,13 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
             } else {
                 events.notice("恢复房间失败：" + SyncException.describe(c));
             }
+            readyGeneration = ++generation;
         });
     }
 
     @Override
     public void onDisconnected(String reason, boolean willRetry) {
+        readyGeneration = 0;
         events.connectionChanged(false);
         events.notice(willRetry ? "与同步服断开（" + reason + "），正在自动重连…" : "已与同步服断开：" + reason);
     }

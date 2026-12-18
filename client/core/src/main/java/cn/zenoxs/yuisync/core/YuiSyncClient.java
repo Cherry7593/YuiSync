@@ -8,6 +8,7 @@ import cn.zenoxs.yuisync.core.audio.HttpWavSource;
 import cn.zenoxs.yuisync.core.audio.JavaSoundOutput;
 import cn.zenoxs.yuisync.core.audio.MusicSourceProvider;
 import cn.zenoxs.yuisync.core.audio.PlaybackState;
+import cn.zenoxs.yuisync.core.bridge.ServerBridgeState;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.PlaybackTimeline;
 import cn.zenoxs.yuisync.core.model.RoomPermissions;
@@ -45,6 +46,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
+import java.util.logging.Logger;
 
 /**
  * YuiSync 客户端核心门面：组装统一房间控制器、流式音频引擎、音乐来源与（按需的）同步连接。版本中立、零 Minecraft 依赖。
@@ -53,6 +55,8 @@ import java.util.function.Supplier;
  * 所有操作都返回 {@link CompletableFuture} 且不阻塞调用线程，可安全地从 Minecraft 主线程调用。
  */
 public final class YuiSyncClient implements AutoCloseable {
+    private static final Logger LOG = Logger.getLogger("YuiSync/Client");
+    private final ServerBridgeState bridge = new ServerBridgeState();
     private final Builder cfg;
     private final AudioEngine engine;
     private final CompositeMusicSource sources = new CompositeMusicSource();
@@ -168,6 +172,10 @@ public final class YuiSyncClient implements AutoCloseable {
         return conn;
     }
 
+    public ServerBridgeState bridge() {
+        return bridge;
+    }
+
     public AudioEngine engine() {
         return engine;
     }
@@ -243,24 +251,42 @@ public final class YuiSyncClient implements AutoCloseable {
     // ======================= 房间操作 =======================
 
     public CompletableFuture<RoomSnapshot> createRoom(String name) {
-        return rooms.createRoom(name);
+        return createRoom(name, null);
     }
 
     /** @param visibility {@code FRIENDS}（仅好友 / 受邀）或 {@code PUBLIC} */
     public CompletableFuture<RoomSnapshot> createRoom(String name, String visibility) {
-        return rooms.createRoom(name, visibility);
+        return bridge.manualRoomChange(rooms.createRoom(name, visibility));
     }
 
     public CompletableFuture<RoomSnapshot> joinRoom(String code) {
-        return rooms.joinRoom(code);
+        return bridge.manualRoomChange(rooms.joinRoom(code));
     }
 
     public CompletableFuture<RoomSnapshot> joinRoomById(String roomId) {
-        return rooms.joinRoomById(roomId);
+        return bridge.manualRoomChange(rooms.joinRoomById(roomId));
     }
 
     public CompletableFuture<Void> leaveRoom() {
-        return rooms.leaveRoom();
+        return bridge.manualRoomChange(rooms.leaveRoom());
+    }
+
+    /** 由 MC 会话在目标连接切换完毕后驱动。直接走 ROOM_JOIN，不依赖聊天、指令或房间码。 */
+    public void tryJoinOfficial(boolean enabled) {
+        OnlineRoomTransport t = online;
+        if (!enabled || t == null || t.connection().state() != SyncConnection.State.CONNECTED) return;
+        long generation = t.readyGeneration();
+        RoomSnapshot current = t.snapshot();
+        var join = bridge.claimOfficialJoin(enabled, generation, current == null ? null : current.roomId());
+        if (join == null) return;
+        rooms.joinRoomById(join.roomId()).whenComplete((room, error) -> {
+            if (t != online || generation != t.readyGeneration() || !bridge.stillCurrent(join)) return;
+            if (error != null) {
+                LOG.warning("自动加入官方频道失败：" + SyncException.describe(error));
+            } else if (join.roomId().equals(room.roomId())) {
+                cfg.notices.accept(Messages.Bridge.AUTO_JOINED);
+            }
+        });
     }
 
     /** 从同步服测试曲目清单解析 {@code tone-a / tone-b / tone-c}。 */

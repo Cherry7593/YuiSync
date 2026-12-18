@@ -1,6 +1,10 @@
 package cn.zenoxs.yuisync.core.bridge;
 
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeProtocol.ServerHello;
+import cn.zenoxs.yuisync.core.room.RoomSnapshot;
+
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 
 /**
  * 「当前 MC 服务器会话」的桥接状态机（纯逻辑，无 I/O、无 MC 依赖，线程安全）。
@@ -36,6 +40,10 @@ public final class ServerBridgeState {
     private String officialRoomId;
     private String officialRoomCode;
     private boolean userOverride;
+    private boolean manualRoomOverride;
+    private int pendingRoomChanges;
+    private long serverSession;
+    private OfficialJoin claimed;
     private boolean helloSent;
     private long lastHelloAtMs;
 
@@ -73,9 +81,11 @@ public final class ServerBridgeState {
      */
     public synchronized HelloDecision onServerHello(ServerHello hello, boolean connectionAlive, long nowMs) {
         serverHasPlugin = true;
+        String target = ServerBridgeProtocol.roomField(hello.officialRoomId());
+        if (!Objects.equals(officialRoomId, target) || !Objects.equals(pushedUrl, hello.serverUrl())) claimed = null;
         pushedUrl = hello.serverUrl();
         pushedAutoConnect = hello.autoConnect();
-        officialRoomId = hello.officialRoomId();
+        officialRoomId = target;
         officialRoomCode = hello.officialRoomCode();
         boolean resend = !helloSent || nowMs - lastHelloAtMs >= HELLO_RESEND_INTERVAL_MS;
         String connect = null;
@@ -112,8 +122,48 @@ public final class ServerBridgeState {
         officialRoomId = null;
         officialRoomCode = null;
         userOverride = false;
+        manualRoomOverride = false;
+        pendingRoomChanges = 0;
+        serverSession++;
+        claimed = null;
         helloSent = false;
         lastHelloAtMs = 0;
+    }
+
+    // ======================= 自动加入官方频道 =======================
+
+    public record OfficialJoin(String roomId, long generation) {
+    }
+
+    /**
+     * 每个已完成恢复的同步连接、每个目标只决策一次。即使入房失败，重复握手或 tick 也不会刷请求。
+     * roomId 只在下发它的同步服上有效，不能向玩家手动选择的其他同步服发起加入。
+     */
+    public synchronized OfficialJoin claimOfficialJoin(boolean enabled, long generation, String onlineRoomId) {
+        if (!enabled || officialRoomId == null || manualRoomOverride || pendingRoomChanges != 0 || generation == 0
+                || (claimed != null && claimed.generation() == generation)) return null;
+        claimed = new OfficialJoin(officialRoomId, generation);
+        if (!ServerBridgeProtocol.sameTarget(activeUrl, pushedUrl)) return null;
+        return officialRoomId.equals(onlineRoomId) ? null : claimed;
+    }
+
+    public synchronized boolean stillCurrent(OfficialJoin join) {
+        return claimed == join && !manualRoomOverride && pendingRoomChanges == 0;
+    }
+
+    /** 只跟踪玩家发起的建房、切房和离开；失败、断线降级及旧 MC 会话的迟到结果不算手动覆盖。 */
+    public synchronized <T> CompletableFuture<T> manualRoomChange(CompletableFuture<T> operation) {
+        long session = serverSession;
+        pendingRoomChanges++;
+        return operation.whenComplete((result, error) -> {
+            synchronized (this) {
+                if (session != serverSession) return;
+                pendingRoomChanges--;
+                if (error == null && (!(result instanceof RoomSnapshot room) || !room.roomId().equals(officialRoomId))) {
+                    manualRoomOverride = true;
+                }
+            }
+        });
     }
 
     // ======================= 同步连接目标 =======================
@@ -124,6 +174,7 @@ public final class ServerBridgeState {
      * @param temporary 是否为服务器推送的临时地址（不落盘）
      */
     public synchronized void onConnectStarted(String url, boolean temporary) {
+        claimed = null;
         activeUrl = url == null || url.isBlank() ? null : url.strip();
         activeTemporary = temporary && activeUrl != null;
     }
@@ -136,6 +187,7 @@ public final class ServerBridgeState {
 
     /** 调用方主动断开同步连接。 */
     public synchronized void onDisconnected() {
+        claimed = null;
         activeUrl = null;
         activeTemporary = false;
     }

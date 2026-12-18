@@ -159,6 +159,7 @@ public final class Messages {
         private Bridge() {
         }
 
+        public static final String AUTO_JOINED = "已自动加入服务器官方频道";
         public static final String AUTO_CONNECTED = "已自动连接本服同步服务：%s";
         public static final String CONNECTING_AND_JOINING = "正在连接同步服务并加入房间…";
         public static final String JOIN_FAILED = "加入房间失败：%s";

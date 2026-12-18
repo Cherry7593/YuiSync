@@ -97,6 +97,18 @@ Mod 内嵌（Jar-in-Jar）：`yuisync-core`、`fr.delthas:javamp3:1.0.1`（MIT�
 配置项（`config/yuisync.json`）：`serverUrl`、`volume`(0–100, 80)、`duckOnUnfocus`(true)、`duckRatio`(0.3)、`cacheLimitMb`(500)、
 `theme`(DARK/LIGHT)、`hudEnabled`(true)、`hudAnchor`(TOP_RIGHT…)、`hudScale`(0.5–2.0)、`hudOpacity`(0.1–1.0)。
 
+直播机可选配置（在 `config/yuisync.json` 中合并以下字段，重启客户端生效）：
+
+```json
+{
+  "audioDevice": "BlackHole 2ch",
+  "autoJoinOfficial": true
+}
+```
+
+- `audioDevice` 默认 `""`（跟随系统）。仅影响 YuiSync 音乐，不改变游戏音效。指定输出不可用时保留配置并回退系统默认；设备恢复后可重新执行切换指令。未起播时按输出能力匹配，起播后以实际打开结果为准。
+- `autoJoinOfficial` 默认 `false`。开启后，在插件下发有效 `officialRoomId` 且对应同步服就绪时直接按 ID 加入，不发送聊天指令。重连优先恢复房间，未恢复时再加入；手动离开、建房或切到其他房间后，本次进服不再自动加入。
+
 ## 已知限制
 
 - 自动化联调使用无头计时输出（`MockAudioOutput`），衡量的是同步算法本身；真实声卡输出延迟与跨平台 JavaSound 表现需阶段五实机验证（ADR-004）。

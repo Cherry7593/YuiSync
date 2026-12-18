@@ -42,6 +42,8 @@ public final class RoomController implements AutoCloseable {
     private final List<Consumer<RoomSnapshot>> snapshotListeners = new CopyOnWriteArrayList<>();
     private volatile OnlineRoomTransport online;
     private volatile RoomTransport active;
+    /** ROOM_JOIN 已发送、尚未切换快照时，离开也必须排在同一连接的入房请求之后。 */
+    private final AtomicReference<CompletableFuture<RoomSnapshot>> joiningById = new AtomicReference<>();
     private volatile boolean connected;
     private ScheduledFuture<?> fallbackTimer;
 
@@ -78,6 +80,7 @@ public final class RoomController implements AutoCloseable {
     public void detachOnline(boolean notify) {
         OnlineRoomTransport t = online;
         online = null;
+        joiningById.set(null);
         if (t == null) return;
         t.setSink(s -> {
         });
@@ -294,10 +297,14 @@ public final class RoomController implements AutoCloseable {
         } catch (SyncException e) {
             return CompletableFuture.failedFuture(e);
         }
-        return onLoop(t.joinById(roomId), () -> switchToOnline(t));
+        CompletableFuture<RoomSnapshot> joining = onLoop(t.joinById(roomId), () -> switchToOnline(t));
+        joiningById.set(joining);
+        joining.whenComplete((s, e) -> joiningById.compareAndSet(joining, null));
+        return joining;
     }
 
     private void switchToOnline(OnlineRoomTransport t) {
+        if (online != t) return; // 已切服：忽略旧连接迟到的入房回调。
         if (fallbackTimer != null) {
             fallbackTimer.cancel(false);
             fallbackTimer = null;
@@ -312,7 +319,8 @@ public final class RoomController implements AutoCloseable {
     }
 
     public CompletableFuture<Void> leaveRoom() {
-        RoomTransport t = active;
+        OnlineRoomTransport target = online;
+        RoomTransport t = target != null && joiningById.get() != null ? target : active;
         return onLoop(t.leave(), () -> {
             active = local;
             local.reset();
