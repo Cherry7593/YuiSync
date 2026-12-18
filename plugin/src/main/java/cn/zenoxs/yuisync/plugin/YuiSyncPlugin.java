@@ -9,6 +9,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 import net.kyori.adventure.text.Component;
+import org.bstats.bukkit.Metrics;
 import org.bukkit.Bukkit;
 import org.bukkit.command.CommandSender;
 import org.bukkit.command.PluginCommand;
@@ -55,6 +56,7 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     private volatile MuteStore muteStore;
     /** PAPI 扩展句柄；以 Object 持有，避免未装 PAPI 时加载其类型。 */
     private Object placeholderHandle;
+    private Metrics metrics;
 
     @Override
     public void onEnable() {
@@ -83,6 +85,12 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
             }
         }
 
+        try {
+            metrics = new Metrics(this, 36133);
+        } catch (LinkageError | RuntimeException e) {
+            getLogger().warning("初始化 bStats 失败: " + e);
+        }
+
         reload(null); // 首次生成配置和后续重载共用后台单写线程
     }
 
@@ -99,6 +107,15 @@ public final class YuiSyncPlugin extends JavaPlugin implements Listener, PluginM
     @Override
     public void onDisable() {
         synchronized (configLock) { stopping = true; }
+        if (metrics != null) {
+            try {
+                metrics.shutdown();
+            } catch (LinkageError | RuntimeException e) {
+                getLogger().warning("关闭 bStats 失败: " + e);
+            } finally {
+                metrics = null;
+            }
+        }
         if (idlePlaylists != null) idlePlaylists.close();
         PlayerTasks tasks = playerTasks;
         if (tasks != null) tasks.close();
