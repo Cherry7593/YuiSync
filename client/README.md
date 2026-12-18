@@ -79,6 +79,9 @@ Mod 内嵌（Jar-in-Jar）：`yuisync-core`、`fr.delthas:javamp3:1.0.1`（MIT�
 /yuisync add <ncm:歌曲ID|tone-a|tone-b|tone-c>
 /yuisync play | pause | seek <秒> | skip
 /yuisync volume <0-100>              主音量（写入配置）
+/yuisync device                      查看当前输出、回退状态和可用设备
+/yuisync device BlackHole 2ch        按名称切换并保存（含空格，无需引号）
+/yuisync device default              恢复跟随系统（也可用 auto）
 /yuisync duck <on|off>               失焦降音开关（写入配置）
 /yuisync status                      房间 / 状态 / 曲目 / stateVersion / 时钟偏移 / RTT / 期望与实际进度 / 当前误差
 /yuisync share | mute                 由 MC 服务端插件处理（客户端不注册，原样转发）

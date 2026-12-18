@@ -2,6 +2,7 @@ package cn.zenoxs.yuisync.mod;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.YuiSyncClient;
+import cn.zenoxs.yuisync.core.audio.JavaSoundOutput;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState;
 import cn.zenoxs.yuisync.core.config.YuiSyncConfig;
 import cn.zenoxs.yuisync.core.lyrics.LyricTimeline;
@@ -83,6 +84,7 @@ public final class YuiSyncSession {
         this.io = Executors.newSingleThreadExecutor(r -> daemon(r, "yuisync-io"));
         this.client = YuiSyncClient.builder()
                 .username(McBridge.username())
+                .audioOutput(() -> new JavaSoundOutput(config.audioDevice()))
                 .cacheDir(dataDir.resolve("cache"))
                 .cacheMaxBytes(config.cacheLimitBytes())
                 .notices(this::notice)
@@ -345,6 +347,14 @@ public final class YuiSyncSession {
 
     void setVolume(int percent) {
         setVolume(percent, true);
+    }
+
+    CompletableFuture<JavaSoundOutput.DeviceStatus> audioDevice(String name) {
+        if (name != null) {
+            config.setAudioDevice(name);
+            saveConfig();
+        }
+        return client.engine().audioDevice(name);
     }
 
     public void setDuck(boolean on) {
