@@ -23,9 +23,11 @@ class YuiSyncConfigTest {
         YuiSyncConfig c = YuiSyncConfig.load(f);
         assertTrue(Files.isRegularFile(f), "首次加载必须立即落盘");
         JsonObject o = JsonParser.parseString(Files.readString(f)).getAsJsonObject();
-        assertEquals(Set.of("serverUrl", "volume", "duckOnUnfocus", "duckRatio", "cacheLimitMb", "theme", "hudEnabled",
+        assertEquals(Set.of("serverUrl", "audioDevice", "autoJoinOfficial", "volume", "duckOnUnfocus", "duckRatio", "cacheLimitMb", "theme", "hudEnabled",
                 "hudAnchor", "hudScale", "hudOpacity"), o.keySet());
         assertEquals(YuiSyncConfig.DEFAULT_SERVER_URL, c.serverUrl());
+        assertEquals("", c.audioDevice());
+        assertFalse(c.autoJoinOfficial());
         assertEquals(80, c.volume());
         assertTrue(c.duckOnUnfocus());
         assertEquals(0.3, c.duckRatio(), 1e-9);
@@ -37,6 +39,38 @@ class YuiSyncConfigTest {
         try (var s = Files.list(f.getParent())) {
             assertEquals(1, s.count(), "不得残留临时文件");
         }
+    }
+
+    @Test
+    void legacyConfigKeepsSystemOutputAndOptInSettingsRoundTrip() throws Exception {
+        Path f = tmp.resolve("yuisync.json");
+        Files.writeString(f, "{\"volume\": 45}");
+        YuiSyncConfig c = YuiSyncConfig.load(f);
+        assertEquals(45, c.volume());
+        assertEquals("", c.audioDevice());
+        assertFalse(c.autoJoinOfficial());
+        JsonObject upgraded = JsonParser.parseString(Files.readString(f)).getAsJsonObject();
+        assertEquals("", upgraded.get("audioDevice").getAsString());
+        assertFalse(upgraded.get("autoJoinOfficial").getAsBoolean());
+
+        c.setAudioDevice("  BlackHole 2ch\t");
+        c.setAutoJoinOfficial(true);
+        c.save();
+        assertEquals("BlackHole 2ch", JsonParser.parseString(Files.readString(f))
+                .getAsJsonObject().get("audioDevice").getAsString());
+        YuiSyncConfig again = YuiSyncConfig.load(f);
+        assertTrue(again.autoJoinOfficial());
+        assertEquals("BlackHole 2ch", again.audioDevice());
+        again.setAudioDevice("  ");
+        again.setAutoJoinOfficial(false);
+        again.save();
+        assertEquals("", YuiSyncConfig.load(f).audioDevice());
+        assertFalse(YuiSyncConfig.load(f).autoJoinOfficial());
+
+        Files.writeString(f, "{\"audioDevice\":\"  Mac mini  \"}");
+        assertEquals("Mac mini", YuiSyncConfig.load(f).audioDevice());
+        Files.writeString(f, "{\"audioDevice\":null}");
+        assertEquals("", YuiSyncConfig.load(f).audioDevice());
     }
 
     @Test
