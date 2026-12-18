@@ -76,6 +76,7 @@ class JavaSoundDevicesTest {
             assertFalse(out.device("BlackHole 2ch", 100).fallback());
             assertEquals(100, out.playedFrames());
             assertTrue(out.device("missing", 120).fallback());
+            assertEquals("missing", out.device(null, 120).configured(), "正常回退应保留指定的设备名");
             assertNull(devices.opened.getLast());
             assertEquals(120, out.playedFrames());
         }
@@ -91,8 +92,13 @@ class JavaSoundDevicesTest {
             assertThrows(AudioOutput.AudioOutputException.class, () -> out.device("USB", 500));
             assertEquals(2, devices.closes, "只释放两个失败的候选，不关闭正在播放的线");
             assertEquals(0, out.playedFrames());
+            var status = out.device(null, 500);
+            assertEquals("BlackHole 2ch", status.configured());
+            assertFalse(status.fallback(), "两条候选线都不可用时，仍是原设备而非系统默认");
+            assertThrows(AudioOutput.AudioOutputException.class, () -> out.device("", 500));
+            assertEquals(status, out.device(null, 500), "恢复系统默认失败也不应改写状态");
         }
-        assertEquals(3, devices.closes);
+        assertEquals(4, devices.closes);
     }
 
     @Test

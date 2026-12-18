@@ -55,7 +55,7 @@ public final class JavaSoundOutput implements AudioOutput {
         }
         close();
         AudioFormat af = audioFormat(fmt);
-        Mixer.Info match = configured.isEmpty() ? null : JavaSoundDevices.match(configured, devices.outputs(af));
+        Mixer.Info match = configured.isEmpty() ? null : resolve(configured, devices.outputs(af));
         bind(fmt, af, match, 0);
     }
 
@@ -63,13 +63,20 @@ public final class JavaSoundOutput implements AudioOutput {
     DeviceStatus device(String request, long writtenFrames) throws AudioOutputException {
         AudioFormat af = format == null ? null : audioFormat(format);
         List<Mixer.Info> outputs = devices.outputs(af);
-        if (request != null) configured = request.strip();
-        Mixer.Info match = JavaSoundDevices.match(configured, outputs);
-        if (request != null) {
-            if (line != null) bind(format, af, match, writtenFrames);
-            else if (match == null && !configured.isEmpty()) warnMissing();
+        Mixer.Info match;
+        if (request == null) {
+            match = line == null ? JavaSoundDevices.match(configured, outputs) : selected;
+        } else {
+            String target = request.strip();
+            match = resolve(target, outputs);
+            if (line != null) {
+                bind(format, af, match, writtenFrames);
+                match = selected;
+            }
+            // 只有指定线或默认线绑定成功才提交；两者都失败时仍沿用旧线和旧配置。
+            configured = target;
         }
-        boolean fallback = !configured.isEmpty() && (line == null ? match == null : selected == null);
+        boolean fallback = !configured.isEmpty() && match == null;
         return new DeviceStatus(configured, fallback, outputs.stream().map(Mixer.Info::getName).toList());
     }
 
@@ -83,8 +90,6 @@ public final class JavaSoundOutput implements AudioOutput {
             } catch (LineUnavailableException | RuntimeException e) {
                 LOG.warning("无法打开指定音频设备 " + match.getName() + "，回退系统默认：" + e);
             }
-        } else if (!configured.isEmpty()) {
-            warnMissing();
         }
         if (line != null && selected == null) return;
         try {
@@ -94,8 +99,10 @@ public final class JavaSoundOutput implements AudioOutput {
         }
     }
 
-    private void warnMissing() {
-        LOG.warning("未找到指定音频输出设备 " + configured + "，回退系统默认");
+    private static Mixer.Info resolve(String name, List<Mixer.Info> outputs) {
+        Mixer.Info match = JavaSoundDevices.match(name, outputs);
+        if (match == null && !name.isEmpty()) LOG.warning("未找到指定音频输出设备 " + name + "，回退系统默认");
+        return match;
     }
 
     private void replace(PcmFormat fmt, AudioFormat af, Mixer.Info info, int bytes, long writtenFrames)

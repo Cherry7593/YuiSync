@@ -352,11 +352,13 @@ public final class YuiSyncSession {
     }
 
     CompletableFuture<JavaSoundOutput.DeviceStatus> audioDevice(String name) {
-        if (name != null) {
-            config.setAudioDevice(name);
+        var result = client.engine().audioDevice(name);
+        if (name == null) return result;
+        return result.thenApply(status -> {
+            config.setAudioDevice(status.configured());
             saveConfig();
-        }
-        return client.engine().audioDevice(name);
+            return status;
+        });
     }
 
     public void setDuck(boolean on) {
