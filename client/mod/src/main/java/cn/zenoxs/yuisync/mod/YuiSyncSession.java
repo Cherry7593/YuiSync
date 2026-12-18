@@ -2,6 +2,7 @@ package cn.zenoxs.yuisync.mod;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.YuiSyncClient;
+import cn.zenoxs.yuisync.core.audio.JavaSoundOutput;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState;
 import cn.zenoxs.yuisync.core.config.YuiSyncConfig;
 import cn.zenoxs.yuisync.core.lyrics.LyricTimeline;
@@ -57,7 +58,7 @@ public final class YuiSyncSession {
     private final UiTextures textures;
     private final LyricsCache lyrics;
     /** 当前 MC 服务器会话的 {@code yuisync:bridge} 状态（服务器推送地址临时生效，不落盘）。 */
-    private final ServerBridgeState bridge = new ServerBridgeState();
+    private final ServerBridgeState bridge;
     /** 最近一次发起的连接（一键进房在连接中时复用，避免重复重连）。 */
     private volatile CompletableFuture<Void> lastConnect;
     private volatile boolean closing;
@@ -83,10 +84,12 @@ public final class YuiSyncSession {
         this.io = Executors.newSingleThreadExecutor(r -> daemon(r, "yuisync-io"));
         this.client = YuiSyncClient.builder()
                 .username(McBridge.username())
+                .audioOutput(() -> new JavaSoundOutput(config.audioDevice()))
                 .cacheDir(dataDir.resolve("cache"))
                 .cacheMaxBytes(config.cacheLimitBytes())
                 .notices(this::notice)
                 .build();
+        this.bridge = client.bridge();
         try {
             this.neteaseSource = new NeteaseMusicSource(netease, neteaseHttp, client.audioCache());
             this.covers = new CoverCache(neteaseHttp, dataDir.resolve("covers"), CoverCache.DEFAULT_MAX_BYTES);
@@ -317,9 +320,10 @@ public final class YuiSyncSession {
     // ---------------- 音频与缓存 ----------------
 
     /**
-     * 每个客户端 tick 由主线程调用：私人漫游每秒兜底检查一次（房间空闲时不会有新快照，补队失败后靠它重试）。
+     * 主线程 tick：等切服完成后再检查自动入房；私人漫游每秒兜底检查一次（空闲时没有新快照）。
      */
     void onClientTick() {
+        if (!closing && pendingConnect() == null) client.tryJoinOfficial(config.autoJoinOfficial());
         if (++fmTicks < 20) return;
         fmTicks = 0;
         if (ncm.fm().active()) ncm.fm().onRoomSnapshot(client.rooms().snapshot(), client.selfUuid());
@@ -345,6 +349,16 @@ public final class YuiSyncSession {
 
     void setVolume(int percent) {
         setVolume(percent, true);
+    }
+
+    CompletableFuture<JavaSoundOutput.DeviceStatus> audioDevice(String name) {
+        var result = client.engine().audioDevice(name);
+        if (name == null) return result;
+        return result.thenApply(status -> {
+            config.setAudioDevice(status.configured());
+            saveConfig();
+            return status;
+        });
     }
 
     public void setDuck(boolean on) {

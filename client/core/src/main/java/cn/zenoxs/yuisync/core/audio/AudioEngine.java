@@ -5,6 +5,7 @@ import cn.zenoxs.yuisync.core.model.TrackRef;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.function.DoubleSupplier;
@@ -36,7 +37,7 @@ public final class AudioEngine implements AutoCloseable {
         }
     }
 
-    private sealed interface Cmd permits Load, Seek, Play, Pause, Stop, Nudge, Shutdown {
+    private sealed interface Cmd permits Load, Seek, Play, Pause, Stop, Nudge, Device, Shutdown {
     }
 
     private record Load(TrackRef track, DoubleSupplier position, boolean play) implements Cmd {
@@ -55,6 +56,9 @@ public final class AudioEngine implements AutoCloseable {
     }
 
     private record Nudge(double deltaMs) implements Cmd {
+    }
+
+    private record Device(String name, CompletableFuture<JavaSoundOutput.DeviceStatus> result) implements Cmd {
     }
 
     private record Shutdown() implements Cmd {
@@ -159,6 +163,13 @@ public final class AudioEngine implements AutoCloseable {
      */
     public void nudge(double deltaMs) {
         commands.add(new Nudge(deltaMs));
+    }
+
+    /** null 查询，空串恢复系统默认。枚举和切换都串行投递，不在调用线程打开或关闭音频设备。 */
+    public CompletableFuture<JavaSoundOutput.DeviceStatus> audioDevice(String name) {
+        CompletableFuture<JavaSoundOutput.DeviceStatus> result = new CompletableFuture<>();
+        commands.add(new Device(name, result));
+        return result;
     }
 
     /** 主音量 0.0 – 1.0（软件增益，平滑过渡到后续解码数据）。 */
@@ -320,6 +331,17 @@ public final class AudioEngine implements AutoCloseable {
                 if (open == null && state == PlaybackState.PLAYING && decoder != null) nudgeInternal(n.deltaMs());
                 return open;
             }
+            case Device d -> {
+                try {
+                    if (!(output instanceof JavaSoundOutput sound)) throw new UnsupportedOperationException();
+                    d.result().complete(sound.device(d.name(), writtenFrames));
+                } catch (AudioOutput.AudioOutputException | RuntimeException e) {
+                    // 两条线都无法打开时保留原输出，不能让设备指令触发引擎 fail()。
+                    LOG.log(Level.WARNING, "音频设备操作失败", e);
+                    d.result().completeExceptionally(e);
+                }
+                return open;
+            }
             case Shutdown s -> {
                 return open;
             }
@@ -371,6 +393,7 @@ public final class AudioEngine implements AutoCloseable {
         currentGain = targetGain();
         try {
             if (!format.equals(outputFormat)) {
+                outputFormat = null;
                 output.open(format);
                 outputFormat = format;
             }

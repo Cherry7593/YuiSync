@@ -15,6 +15,15 @@ public final class Messages {
     public static final String QR_EXPIRED = "二维码已过期，请重新获取";
     public static final String NETEASE_LOGGED_OUT = "已退出网易云登录";
 
+    // 音频输出
+    public static final String DEVICE_SYSTEM = "跟随系统";
+    public static final String DEVICE_CURRENT = "当前输出设备：%s";
+    public static final String DEVICE_FALLBACK = "当前输出设备：%s（未找到，已回退系统默认）";
+    public static final String DEVICE_LIST = "可用输出设备：";
+    public static final String DEVICE_SET = "输出设备已设为：%s";
+    public static final String DEVICE_RESET = "输出设备已恢复为跟随系统";
+    public static final String DEVICE_MISSING = "未找到匹配的输出设备：%s，已保留设置并回退系统默认";
+
     // 降级
     public static final String UNAVAILABLE_VIP = "当前歌曲需要网易云 VIP，已静音同步房间进度";
     public static final String UNAVAILABLE_COPYRIGHT = "当前歌曲暂无版权，已静音同步房间进度";
@@ -150,6 +159,7 @@ public final class Messages {
         private Bridge() {
         }
 
+        public static final String AUTO_JOINED = "已自动加入服务器官方频道";
         public static final String AUTO_CONNECTED = "已自动连接本服同步服务：%s";
         public static final String CONNECTING_AND_JOINING = "正在连接同步服务并加入房间…";
         public static final String JOIN_FAILED = "加入房间失败：%s";

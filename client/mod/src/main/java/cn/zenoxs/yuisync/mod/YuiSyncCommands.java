@@ -93,6 +93,10 @@ final class YuiSyncCommands {
                                     McBridge.chat("音量已设为 " + v + "%");
                                     return 1;
                                 })))
+                .then(literal("device")
+                        .executes(ctx -> device(session, null))
+                        .then(argument("name", StringArgumentType.greedyString())
+                                .executes(ctx -> device(session, StringArgumentType.getString(ctx, "name").strip()))))
                 .then(literal("duck")
                         .then(literal("on").executes(ctx -> duck(session, true)))
                         .then(literal("off").executes(ctx -> duck(session, false))))
@@ -139,7 +143,7 @@ final class YuiSyncCommands {
 
     private static int help() {
         McBridge.chat("用法：connect <地址> [dev] · create [名称] · join <房间码|房间ID> · leave · login · logout · search <关键词> · "
-                + "add <ncm:歌曲ID|playlist:歌单ID|歌单链接|tone-a> · fm <on|off|next|trash> · play · pause · seek <秒> · skip · voteskip · volume <0-100> · duck <on|off> · status",
+                + "add <ncm:歌曲ID|playlist:歌单ID|歌单链接|tone-a> · fm <on|off|next|trash> · play · pause · seek <秒> · skip · voteskip · volume <0-100> · device [default|auto|名称] · duck <on|off> · status",
                 ChatFormatting.GRAY);
         return 1;
     }
@@ -230,6 +234,28 @@ final class YuiSyncCommands {
                 List<String> ar = t.ref().artists();
                 McBridge.chat("ncm:" + t.id() + "  " + t.ref().title() + (ar.isEmpty() ? "" : " - " + String.join(" / ", ar))
                         + (t.vipOnly() ? "  [VIP]" : ""), t.vipOnly() ? ChatFormatting.GOLD : ChatFormatting.WHITE);
+            }
+        });
+        return 1;
+    }
+
+    private static int device(YuiSyncSession session, String name) {
+        boolean reset = "default".equalsIgnoreCase(name) || "auto".equalsIgnoreCase(name);
+        session.audioDevice(reset ? "" : name).whenComplete((status, error) -> {
+            if (error != null) {
+                McBridge.chatError(SyncException.describe(error));
+                return;
+            }
+            String configured = status.configured();
+            if (name == null) {
+                String label = configured.isEmpty() ? Messages.DEVICE_SYSTEM : configured;
+                McBridge.chat((status.fallback() ? Messages.DEVICE_FALLBACK : Messages.DEVICE_CURRENT).formatted(label));
+                McBridge.chat(Messages.DEVICE_LIST + String.join("、", status.available()), ChatFormatting.GRAY);
+            } else if (status.fallback()) {
+                McBridge.chat(Messages.DEVICE_MISSING.formatted(configured), ChatFormatting.GOLD);
+            } else {
+                McBridge.chat(configured.isEmpty() ? Messages.DEVICE_RESET : Messages.DEVICE_SET.formatted(configured),
+                        ChatFormatting.GREEN);
             }
         });
         return 1;

@@ -38,6 +38,8 @@ public final class YuiSyncConfig {
     /** 磁盘上的 JSON 结构（字段名即配置键）。 */
     static final class Data {
         String serverUrl = DEFAULT_SERVER_URL;
+        String audioDevice = "";
+        boolean autoJoinOfficial;
         int volume = 80;
         boolean duckOnUnfocus = true;
         double duckRatio = 0.3;
@@ -96,6 +98,7 @@ public final class YuiSyncConfig {
     static void normalize(Data d) {
         if (d.serverUrl == null) d.serverUrl = "";
         d.serverUrl = d.serverUrl.trim();
+        d.audioDevice = d.audioDevice == null ? "" : d.audioDevice.strip();
         d.volume = clamp(d.volume, 0, 100);
         d.duckRatio = clamp(finite(d.duckRatio, 0.3), 0.0, 1.0);
         d.cacheLimitMb = clamp(d.cacheLimitMb, CACHE_MIN_MB, CACHE_MAX_MB);
@@ -175,6 +178,14 @@ public final class YuiSyncConfig {
         return data.serverUrl;
     }
 
+    public synchronized String audioDevice() {
+        return data.audioDevice;
+    }
+
+    public synchronized boolean autoJoinOfficial() {
+        return data.autoJoinOfficial;
+    }
+
     public synchronized int volume() {
         return data.volume;
     }
@@ -220,6 +231,15 @@ public final class YuiSyncConfig {
     public synchronized void setServerUrl(String v) {
         data.serverUrl = v;
         normalize(data);
+    }
+
+    public synchronized void setAudioDevice(String v) {
+        data.audioDevice = v;
+        normalize(data);
+    }
+
+    public synchronized void setAutoJoinOfficial(boolean v) {
+        data.autoJoinOfficial = v;
     }
 
     public synchronized void setVolume(int v) {

@@ -4,6 +4,8 @@ import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.YuiSyncClient;
 import cn.zenoxs.yuisync.core.audio.MemoryPcmSource;
 import cn.zenoxs.yuisync.core.audio.MockAudioOutput;
+import cn.zenoxs.yuisync.core.audio.PlaybackState;
+import cn.zenoxs.yuisync.core.bridge.ServerBridgeProtocol.ServerHello;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.RoomPermissions;
@@ -139,6 +141,53 @@ class OfficialChannelSyncTest {
     }
 
     // ======================= 官方频道 + 兜底歌单 + 大厅 =======================
+
+    @Test
+    void officialAutoJoinUsesRoomIdAndRespectsResumeAndManualLeave() throws Exception {
+        List<String> notices = new CopyOnWriteArrayList<>();
+        try (ServerProcess server = ServerProcess.start(Map.of(
+                     "YUISYNC_CHANNEL_ENABLED", "true", "YUISYNC_CHANNEL_IDLE_PLAYLIST_PATH", idleFile.toString(),
+                     "YUISYNC_RECONNECT_GRACE_MS", "0"));
+             YuiSyncClient c = YuiSyncClient.builder().httpUrl(server.httpUrl()).username("Radio")
+                     .musicSource("fixture", MemoryPcmSource.playable()).audioOutput(MockAudioOutput::new)
+                     .notices(notices::add).cacheDir(tmp.resolve("radio-cache")).build()) {
+            c.bridge().onJoinServer();
+            c.bridge().onConnectStarted(server.httpUrl(), false);
+            c.connect().get(15, TimeUnit.SECONDS);
+            String id = officialSummary(c.social().lobby().get(5, TimeUnit.SECONDS)).roomId();
+            ServerHello hello = new ServerHello(server.httpUrl(), id, null, true);
+            c.bridge().onServerHello(hello, true, 0);
+            c.tryJoinOfficial(true);
+            Await.until("按 ID 自动入房并同步兜底曲目", 5000, () -> notices.contains(Messages.Bridge.AUTO_JOINED)
+                    && snap(c).isOfficial() && c.engine().state() == PlaybackState.PLAYING);
+            assertEquals("idle0", currentTrackId(c));
+            c.simulateNetworkDrop();
+            Await.until("重连恢复完成", 10000, () -> c.onlineTransport().readyGeneration() == 2);
+            assertNull(c.onlineTransport().snapshot(), "宽限期为 0，ROOM_RESUME 应已失去成员资格");
+            c.tryJoinOfficial(true);
+            Await.until("恢复失败后按 ID 重新入房", 5000,
+                    () -> notices.stream().filter(Messages.Bridge.AUTO_JOINED::equals).count() == 2);
+            assertEquals(id, snap(c).roomId());
+            c.leaveRoom().get(5, TimeUnit.SECONDS);
+            c.simulateNetworkDrop();
+            Await.until("离开后重连", 10000, () -> c.onlineTransport().readyGeneration() == 3);
+            c.tryJoinOfficial(true);
+            assertEquals(0, officialSummary(c.social().lobby().get(5, TimeUnit.SECONDS)).memberCount());
+            assertEquals(2, notices.stream().filter(Messages.Bridge.AUTO_JOINED::equals).count());
+            c.bridge().onLeaveServer(server.httpUrl());
+            c.bridge().onJoinServer();
+            c.bridge().onServerHello(hello, true, 10000);
+            c.tryJoinOfficial(true);
+            c.leaveRoom().get(5, TimeUnit.SECONDS);
+            assertEquals(0, officialSummary(c.social().lobby().get(5, TimeUnit.SECONDS)).memberCount(),
+                    "在自动加入请求后立即离开，也应按顺序离开在线房间");
+            c.bridge().onLeaveServer(server.httpUrl());
+            c.bridge().onJoinServer();
+            c.bridge().onServerHello(hello, true, 20000);
+            c.tryJoinOfficial(true);
+            Await.until("下一次进服可以再次自动加入", 5000, () -> snap(c).isOfficial());
+        }
+    }
 
     @Test
     void channelPinnedInLobbyAndIdlePlaylistStartsWhenFirstListenerJoins() throws Exception {

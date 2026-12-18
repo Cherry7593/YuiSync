@@ -5,12 +5,15 @@ import cn.zenoxs.yuisync.core.bridge.ServerBridgeState.HelloDecision;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState.Restore;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState.RestoreKind;
 import cn.zenoxs.yuisync.core.config.YuiSyncConfig;
+import cn.zenoxs.yuisync.core.room.RoomSnapshot;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.List;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -46,6 +49,66 @@ class ServerBridgeStateTest {
         ServerBridgeState s = new ServerBridgeState();
         if (saved != null && !saved.isBlank()) s.onConnectStarted(saved, false);
         return s;
+    }
+
+    @Test
+    void officialJoinRequiresOptInValidHelloAndReadyTarget() {
+        ServerBridgeState s = startedWith(SAVED);
+        s.onJoinServer();
+        assertNull(s.claimOfficialJoin(true, 1, null));
+        s.onServerHello(new ServerHello(SAVED, null, "SERVER", true), true, 0);
+        assertNull(s.claimOfficialJoin(true, 1, null), "不能用房间码代替 roomId");
+        receive(s, PUSHED, false, true, 100);
+        assertNull(s.claimOfficialJoin(true, 1, null), "不能把推送的 roomId 发往另一同步服");
+        s.onConnectStarted(PUSHED, true);
+        assertNull(s.claimOfficialJoin(false, 1, null));
+        assertNull(s.claimOfficialJoin(true, 0, null), "等待连接就绪和 ROOM_RESUME");
+        var first = s.claimOfficialJoin(true, 1, "old-room");
+        assertEquals("server-channel", first.roomId());
+        receive(s, PUSHED, true, true, 5000);
+        assertNull(s.claimOfficialJoin(true, 1, null), "握手重发或上次请求在途时不重复加入");
+        assertNull(s.claimOfficialJoin(true, 2, "server-channel"), "重连已成功恢复时不二次进房");
+        assertFalse(s.stillCurrent(first));
+        assertEquals("server-channel", s.claimOfficialJoin(true, 3, null).roomId(), "若恢复失去成员资格则自动回房");
+        s.onConnectStarted(PUSHED, true);
+        assertEquals("server-channel", s.claimOfficialJoin(true, 1, null).roomId(), "切换连接对象后重新决策");
+    }
+
+    @Test
+    void manualLeaveOrSwitchSuppressesRejoinUntilNextServerSession() {
+        for (RoomSnapshot target : new RoomSnapshot[]{null,
+                new RoomSnapshot("other", "ABCDEF", "other", false, "host", List.of(), List.of(), 0, null)}) {
+            ServerBridgeState s = startedWith(SAVED);
+            s.onJoinServer();
+            receive(s, SAVED, true, true, 0);
+            var join = s.claimOfficialJoin(true, 1, null);
+            CompletableFuture<RoomSnapshot> manual = new CompletableFuture<>();
+            s.manualRoomChange(manual);
+            assertNull(s.claimOfficialJoin(true, 2, null), "手动操作在途时不抢房");
+            manual.complete(target);
+            assertFalse(s.stillCurrent(join));
+            receive(s, SAVED, true, true, 9000);
+            assertNull(s.claimOfficialJoin(true, 3, null));
+            s.onLeaveServer(SAVED);
+            assertNull(s.claimOfficialJoin(true, 4, null));
+            s.onJoinServer();
+            receive(s, SAVED, true, true, 10000);
+            assertEquals("server-channel", s.claimOfficialJoin(true, 4, null).roomId());
+        }
+    }
+
+    @Test
+    void lateOrFailedManualActionsDoNotOverrideNewSession() {
+        ServerBridgeState s = startedWith(SAVED);
+        s.onJoinServer();
+        CompletableFuture<Void> late = new CompletableFuture<>();
+        s.manualRoomChange(late);
+        s.onLeaveServer(SAVED);
+        s.onJoinServer();
+        receive(s, SAVED, true, true, 0);
+        late.complete(null);
+        s.manualRoomChange(CompletableFuture.failedFuture(new IllegalArgumentException()));
+        assertEquals("server-channel", s.claimOfficialJoin(true, 1, null).roomId());
     }
 
     @Test
