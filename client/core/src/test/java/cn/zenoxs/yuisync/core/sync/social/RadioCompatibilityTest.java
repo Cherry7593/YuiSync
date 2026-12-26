@@ -28,6 +28,7 @@ class RadioCompatibilityTest {
         assertFalse(s.queue().getFirst().isIdle());
         assertEquals(0, s.maxQueuePerMember());
         assertNull(s.voteSkip());
+        assertFalse(s.timeline().singleLoop());
         assertNull(RoomView.queueLimitHint(s, "guest"));
         assertTrue(s.canControl("host"));
         assertFalse(s.canControl("guest"));

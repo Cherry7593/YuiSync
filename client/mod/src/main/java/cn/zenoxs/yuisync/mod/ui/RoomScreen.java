@@ -70,6 +70,9 @@ public final class RoomScreen extends BaseScreen {
     private long queuePulseAt;
     /** 等待投票回执时防止重复提交；票数与高亮只读服务端快照。 */
     private boolean voteBusy;
+    /** 单曲循环 / 置顶请求在途，防止重复提交。 */
+    private boolean loopBusy;
+    private boolean pinBusy;
 
     public RoomScreen(YuiSyncSession session) {
         super(session, Messages.Room.SHARED_QUEUE);
@@ -206,7 +209,7 @@ public final class RoomScreen extends BaseScreen {
                 : RoomView.degradeNotice(state, client().engine().lastError());
         List<String> noticeLines = notice == null ? List.of() : g.wrap(notice, iw - 8, 2);
         // 封面按剩余空间自适应：先保证标题 / 提示 / 进度 / 播控 / 两行歌词放得下
-        int reserved = 24 + (noticeLines.isEmpty() ? 0 : noticeLines.size() * 10 + 8) + 24 + 30 + 26 + (fmOn ? 18 : 0)
+        int reserved = 24 + (noticeLines.isEmpty() ? 0 : noticeLines.size() * 10 + 8) + 24 + 30 + 20 + 26 + (fmOn ? 18 : 0)
                 + (showVoteProgress ? 14 : 0);
         int coverSize = Math.max(28, Math.min(Math.min(iw, 112), col.h() - 18 - reserved));
         Rect art = new Rect(col.x() + (col.w() - coverSize) / 2, col.y() + 10, coverSize, coverSize);
@@ -274,6 +277,8 @@ public final class RoomScreen extends BaseScreen {
             iconButton(g, next, "next", canControl && hasAnything, () -> after(client().skip(), null));
         }
         y += 30;
+        drawLoop(g, s, self, track != null, cx, y - 4, iw);
+        y += 20;
         if (showVoteProgress) {
             g.textCentered(g.trim(RoomView.voteLabel(s), iw), cx, y, p.textDim());
             y += 14;
@@ -334,6 +339,38 @@ public final class RoomScreen extends BaseScreen {
             g.fill(bx, r.bottom() - 3, bx + bw, r.bottom() - 2, Palette.alpha(p.accent(), 0.25));
             g.fill(bx, r.bottom() - 3, bx + (int) Math.round(bw * frac), r.bottom() - 2, p.accent());
         }
+    }
+
+    /** 单曲循环开关：所有成员可见状态；无权限时置灰，点击给出权限提示。 */
+    private void drawLoop(Gfx g, RoomSnapshot s, String self, boolean active, int cx, int y, int maxW) {
+        String denied = RoomView.loopPinDenied(s, self);
+        boolean on = RoomView.singleLoop(s);
+        int w = Math.min(maxW, btnW(g, Messages.Room.LOOP_ON));
+        Rect r = new Rect(cx - w / 2, y, w, BTN_H);
+        button(g, r, RoomView.loopLabel(s), on ? Btn.PRIMARY : Btn.SECONDARY, denied == null && active && !loopBusy, () -> {
+            loopBusy = true;
+            client().setSingleLoop(!on, s.roomId(), s.currentItem().itemId()).whenComplete((v, e) -> McBridge.onMain(() -> {
+                loopBusy = false;
+                if (e != null) session.toastError(e);
+                else session.toast(on ? Messages.Room.LOOP_DISABLED : Messages.Room.LOOP_ENABLED);
+            }));
+        });
+        if (denied != null) hit(r, () -> session.toastError(denied));
+        tooltip(r, denied == null ? Messages.Room.LOOP_TIP : denied);
+    }
+
+    /** 置顶按钮；无权限时置灰，点击给出权限提示。 */
+    private void drawPin(Gfx g, RoomSnapshot s, QueueItem q, String denied, Rect r) {
+        button(g, r, Messages.Room.PIN, Btn.GHOST, denied == null && !pinBusy, () -> {
+            pinBusy = true;
+            client().pinInQueue(q.itemId(), s.roomId()).whenComplete((v, e) -> McBridge.onMain(() -> {
+                pinBusy = false;
+                if (e != null) session.toastError(e);
+                else session.toast(Messages.Room.PINNED);
+            }));
+        });
+        if (denied != null) hit(r, () -> session.toastError(denied));
+        tooltip(r, denied == null ? Messages.Room.PIN_TIP : denied);
     }
 
     private void voteSkip() {
@@ -568,9 +605,13 @@ public final class RoomScreen extends BaseScreen {
             queueText(g, cur, lx, y, r.right() - 6 - lx, false);
             y += 22;
         }
+        String pinDenied = RoomView.loopPinDenied(s, self);
+        int pinW = btnW(g, Messages.Room.PIN) - 4;
         int idx = 1;
         for (QueueItem q : s.queue()) {
-            Rect r = new Rect(v.x(), y, v.w() - 4, 20);
+            // 窄栏放不下歌名和两个按钮：可置顶时按钮换到第二行。
+            boolean twoLine = pinDenied == null && idx > 1 && v.w() - 4 < 120;
+            Rect r = new Rect(v.x(), y, v.w() - 4, twoLine ? 36 : 20);
             boolean hover = hit(r, null);
             if (hover) g.round(r, 2, p.hover());
             String n = String.valueOf(idx++);
@@ -584,8 +625,16 @@ public final class RoomScreen extends BaseScreen {
                 g.cross(rm.x() + 4, rm.y() + 4, 6, h ? p.danger() : p.textDim());
                 right = rm.x() - 4;
             }
+            // 队首已是下一首；窄栏或无权限时只在悬停行显示，给歌名留空间。
+            if (twoLine) {
+                drawPin(g, s, q, null, new Rect(r.right() - 4 - pinW, y + 19, pinW, 14));
+            } else if (idx > 2 && r.w() >= 120 && (hover || (pinDenied == null && r.w() >= 180))) {
+                Rect pin = new Rect(right - pinW, y + 3, pinW, 14);
+                drawPin(g, s, q, pinDenied, pin);
+                right = pin.x() - 4;
+            }
             queueText(g, q, x + 20, y, right - (x + 20), true);
-            y += 21;
+            y += r.h() + 1;
         }
         return y + 2;
     }

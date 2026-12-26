@@ -45,6 +45,20 @@ public final class RoomView {
         return s != null && (s.local() || s.canControl(selfUuid));
     }
 
+    /** 单曲循环 / 置顶的无权限提示；自己可操作时 null。 */
+    public static String loopPinDenied(RoomSnapshot s, String selfUuid) {
+        if (s != null && s.canLoopAndPin(selfUuid)) return null;
+        return isOfficial(s) ? Messages.Room.LOOP_PIN_ADMIN_ONLY : Messages.Room.LOOP_PIN_HOST_ONLY;
+    }
+
+    public static boolean singleLoop(RoomSnapshot s) {
+        return s != null && s.timeline().singleLoop();
+    }
+
+    public static String loopLabel(RoomSnapshot s) {
+        return singleLoop(s) ? Messages.Room.LOOP_ON : Messages.Room.LOOP_OFF;
+    }
+
     public static boolean canQueue(RoomSnapshot s, String selfUuid) {
         return s != null && s.canAddQueue(selfUuid);
     }

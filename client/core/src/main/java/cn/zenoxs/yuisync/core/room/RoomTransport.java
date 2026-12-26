@@ -58,6 +58,12 @@ public interface RoomTransport {
 
     CompletableFuture<Void> queueRemove(String itemId);
 
+    /**
+     * 把待播歌曲移到队首（下一首播放），不打断当前曲目；已在队首时空操作，不在待播队列中以 ITEM_NOT_FOUND 失败。
+     * 房间已变化以 STALE_STATE 失败（各房间的 itemId 可能重复）。
+     */
+    CompletableFuture<Void> queuePin(String itemId, String expectedRoomId);
+
     CompletableFuture<Void> play();
 
     CompletableFuture<Void> pause();
@@ -72,6 +78,12 @@ public interface RoomTransport {
      */
     CompletableFuture<Void> skip(String expectedRoomId, long expectedStateVersion);
 
+    /**
+     * 开关当前曲目的单曲循环：自然播完重播本曲，换歌或停播自动关闭。
+     * 开启时当前曲目已不是 {@code expectedItemId} 则以 STALE_STATE 失败；没有当前曲目以 NOTHING_TO_PLAY 失败。
+     */
+    CompletableFuture<Void> setSingleLoop(boolean enabled, String expectedRoomId, String expectedItemId);
+
     /** 投票切当前曲目（{@code PLAYBACK_VOTE_SKIP}，payload 为 {}）。仅在线房间支持，其余一律失败。 */
     default CompletableFuture<VoteSkipResult> voteSkip() {
         return CompletableFuture.failedFuture(new SyncException("NOT_IN_ROOM", Messages.NOT_IN_ONLINE_ROOM));
@@ -82,10 +94,15 @@ public interface RoomTransport {
     /** 仅针对给定快照的当前曲目上报；私人房间返回本机实际执行的动作。 */
     HealthAction reportHealth(RoomSnapshot snapshot, PlaybackHealth health);
 
-    /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列。 */
-    record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue) {
+    /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列 / 单曲循环。 */
+    record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue,
+                        boolean singleLoop) {
         public InitialState {
             queue = queue == null ? List.of() : List.copyOf(queue);
+        }
+
+        public InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue) {
+            this(currentTrack, positionMs, status, queue, false);
         }
     }
 }

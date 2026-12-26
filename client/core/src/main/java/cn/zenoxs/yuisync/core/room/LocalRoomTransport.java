@@ -27,6 +27,8 @@ public final class LocalRoomTransport implements RoomTransport {
     public static final int MAX_QUEUE = 100;
 
     private static final int MAX_UNAVAILABLE_SKIPS = 10;
+    /** 单曲循环两次重播的最短间隔，避免极短曲目空转（与同步服一致）。 */
+    private static final long MIN_LOOP_INTERVAL_MS = 1000;
     private int unavailableSkips;
     private final TimeSource time;
     private final ScheduledExecutorService timers;
@@ -88,11 +90,24 @@ public final class LocalRoomTransport implements RoomTransport {
         return new QueueItem("l_" + itemSeq, t, "local", selfName, now());
     }
 
+    /** 单曲循环绑定当前队列项：同一项的播放 / 暂停 / Seek / 重播保留，换歌或停播自动关闭。 */
     private void setTimeline(PlaybackStatus status, QueueItem item, long pos) {
+        QueueItem cur = timeline.currentItem();
+        boolean loop = timeline.singleLoop() && item != null && cur != null && item.itemId().equals(cur.itemId());
         long p = item == null ? 0 : Math.max(0, Math.min(pos, item.track().durationMs()));
         timeline = new PlaybackTimeline(timeline.stateVersion() + 1, item == null ? PlaybackStatus.STOPPED : status,
-                item, now(), p);
+                item, now(), p, loop);
         scheduleAdvance();
+    }
+
+    /** 锚点不变，只递增 stateVersion；没有当前曲目或状态未变时返回 false。 */
+    private boolean applySingleLoop(boolean enabled) {
+        PlaybackTimeline t = timeline;
+        if (t.currentItem() == null || t.singleLoop() == enabled) return false;
+        timeline = new PlaybackTimeline(t.stateVersion() + 1, t.status(), t.currentItem(), t.anchorServerTimeMs(),
+                t.anchorPositionMs(), enabled);
+        scheduleAdvance();
+        return true;
     }
 
     private void scheduleAdvance() {
@@ -100,11 +115,15 @@ public final class LocalRoomTransport implements RoomTransport {
         advanceTimer = null;
         if (!timeline.playing()) return;
         long remaining = (long) Math.ceil(timeline.currentItem().track().durationMs() - timeline.positionAt(time.nowMs()));
+        if (timeline.singleLoop()) {
+            remaining += Math.max(0, MIN_LOOP_INTERVAL_MS - timeline.currentItem().track().durationMs());
+        }
         long version = timeline.stateVersion();
         advanceTimer = timers.schedule(() -> {
             synchronized (this) {
                 if (timeline.stateVersion() != version) return;
-                advance();
+                if (timeline.singleLoop()) setTimeline(PlaybackStatus.PLAYING, timeline.currentItem(), 0);
+                else advance();
                 publish();
             }
         }, Math.max(0, remaining), TimeUnit.MILLISECONDS);
@@ -129,6 +148,7 @@ public final class LocalRoomTransport implements RoomTransport {
         if (init.currentTrack() != null) {
             setTimeline(init.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING,
                     makeItem(init.currentTrack()), init.positionMs());
+            applySingleLoop(init.singleLoop());
         } else {
             setTimeline(PlaybackStatus.STOPPED, null, 0);
         }
@@ -141,7 +161,8 @@ public final class LocalRoomTransport implements RoomTransport {
         List<TrackRef> q = queue.stream().map(QueueItem::track).toList();
         TrackRef cur = timeline.currentItem() == null ? null : timeline.currentItem().track();
         return new InitialState(cur, (long) timeline.positionAt(time.nowMs()),
-                timeline.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING, q);
+                timeline.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING, q,
+                timeline.singleLoop());
     }
 
     /** 清空为闲置私人房间（不推送）。 */
@@ -222,6 +243,39 @@ public final class LocalRoomTransport implements RoomTransport {
         }
         queueVersion++;
         publish();
+        return done(null);
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> queuePin(String itemId, String expectedRoomId) {
+        if (!LOCAL_ROOM_ID.equals(expectedRoomId)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化"));
+        }
+        for (int i = 0; i < queue.size(); i++) {
+            if (!queue.get(i).itemId().equals(itemId)) continue;
+            if (i > 0) {
+                queue.add(0, queue.remove(i));
+                queueVersion++;
+                publish();
+            }
+            return done(null);
+        }
+        return CompletableFuture.failedFuture(new SyncException("ITEM_NOT_FOUND", "队列中没有该歌曲"));
+    }
+
+    @Override
+    public synchronized CompletableFuture<Void> setSingleLoop(boolean enabled, String expectedRoomId, String expectedItemId) {
+        if (!LOCAL_ROOM_ID.equals(expectedRoomId)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化"));
+        }
+        if (enabled) {
+            QueueItem cur = timeline.currentItem();
+            if (cur == null) return CompletableFuture.failedFuture(new SyncException("NOTHING_TO_PLAY", "当前没有歌曲"));
+            if (expectedItemId != null && !expectedItemId.equals(cur.itemId())) {
+                return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "当前曲目已变化"));
+            }
+        }
+        if (applySingleLoop(enabled)) publish();
         return done(null);
     }
 
