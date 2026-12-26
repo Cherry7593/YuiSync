@@ -1,6 +1,7 @@
 import { randomBytes, randomInt } from 'node:crypto';
 import {
   isObject,
+  optionalBoolean,
   optionalString,
   ProtocolError,
   S2C,
@@ -100,6 +101,8 @@ export interface RoomChangeObserver {
 export type OfficialControlAction = 'skip' | 'pause' | 'resume';
 
 const MAX_UNAVAILABLE_SKIPS = 5;
+/** 单曲循环两次重播的最短间隔，避免极短曲目造成高频广播。 */
+const MIN_LOOP_INTERVAL_MS = 1000;
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
 function memberQueueLimitError(limit: number): ProtocolError {
@@ -234,7 +237,8 @@ export class RoomManager {
     };
 
     // 本地私人房间无缝升级：校验初始曲目、进度与队列。
-    let initialCurrent: { track: TrackRef; positionMs: number; status: 'PLAYING' | 'PAUSED' } | null = null;
+    let initialCurrent: { track: TrackRef; positionMs: number; status: 'PLAYING' | 'PAUSED'; singleLoop: boolean } | null =
+      null;
     let initialQueue: TrackRef[] = [];
     if (p.initial !== undefined) {
       if (!isObject(p.initial)) throw new ProtocolError('INVALID_PAYLOAD', 'initial 必须是对象');
@@ -246,7 +250,8 @@ export class RoomManager {
         if (status !== 'PLAYING' && status !== 'PAUSED') {
           throw new ProtocolError('INVALID_PAYLOAD', 'initial.status 仅支持 PLAYING / PAUSED');
         }
-        initialCurrent = { track, positionMs: Math.min(positionMs, track.durationMs), status };
+        const singleLoop = optionalBoolean(init.singleLoop, 'initial.singleLoop') ?? false;
+        initialCurrent = { track, positionMs: Math.min(positionMs, track.durationMs), status, singleLoop };
       }
       if (init.queue !== undefined) {
         if (!Array.isArray(init.queue)) throw new ProtocolError('INVALID_PAYLOAD', 'initial.queue 必须是数组');
@@ -273,6 +278,7 @@ export class RoomManager {
     for (const track of initialQueue) room.enqueue(room.makeItem(track, actor, nowMs));
     if (initialCurrent) {
       room.load(room.makeItem(initialCurrent.track, actor, nowMs), initialCurrent.positionMs, initialCurrent.status, nowMs);
+      if (initialCurrent.singleLoop) room.setSingleLoop(true);
       this.scheduleAdvance(room);
     }
     room.presenceItemId = room.timeline.currentItem?.itemId ?? null;
@@ -464,6 +470,20 @@ export class RoomManager {
     return this.result(room);
   }
 
+  /** 置顶待播歌曲（下一首播放）；已在队首时空操作。 */
+  queuePin(actor: Actor, d: unknown): OpResult {
+    const room = this.requireRoom(actor.uuid);
+    const p = isObject(d) ? d : {};
+    this.requireExpectedRoom(room, p);
+    this.requireLoopAndPin(room, actor.uuid);
+    const itemId = optionalString(p.itemId, 'itemId');
+    if (!itemId) throw new ProtocolError('INVALID_PAYLOAD', '需要 itemId');
+    const moved = room.pinQueued(itemId);
+    if (moved === null) throw new ProtocolError('ITEM_NOT_FOUND', '队列中没有该歌曲');
+    if (moved) this.broadcastQueue(room);
+    return this.result(room);
+  }
+
   // ======================= 播放控制 =======================
 
   play(actor: Actor, d: unknown): OpResult {
@@ -503,6 +523,27 @@ export class RoomManager {
     if (!room.timeline.currentItem && room.queue.length === 0) return this.result(room);
     this.skipCurrent(room);
     return this.result(room);
+  }
+
+  /**
+   * 开关当前曲目的单曲循环。开启时可带 `itemId`，与当前曲目不符回 STALE_STATE，避免误循环刚切到的歌；
+   * 换歌后循环已自动关闭，因此关闭操作总是幂等成功。
+   */
+  setLoop(actor: Actor, d: unknown): OpResult {
+    const room = this.requireRoom(actor.uuid);
+    const p = isObject(d) ? d : {};
+    this.requireExpectedRoom(room, p);
+    this.requireLoopAndPin(room, actor.uuid);
+    const enabled = optionalBoolean(p.enabled, 'enabled');
+    if (enabled === undefined) throw new ProtocolError('INVALID_PAYLOAD', '需要 enabled');
+    const itemId = optionalString(p.itemId, 'itemId');
+    if (enabled) {
+      const current = room.timeline.currentItem;
+      if (!current) throw new ProtocolError('NOTHING_TO_PLAY', '当前没有歌曲');
+      if (itemId !== undefined && itemId !== current.itemId) throw new ProtocolError('STALE_STATE', '当前曲目已变化');
+    }
+    if (room.setSingleLoop(enabled)) this.onTimelineChanged(room);
+    return this.result(room, { singleLoop: enabled });
   }
 
   /**
@@ -837,8 +878,12 @@ export class RoomManager {
       clearTimeout(room.advanceTimer);
       room.advanceTimer = undefined;
     }
-    const remaining = room.remainingMs(this.now());
+    let remaining = room.remainingMs(this.now());
     if (remaining === null) return;
+    if (room.timeline.singleLoop) {
+      // 短于最短间隔的曲目播完后补足等待，从头播放时两次重播正好相隔该间隔。
+      remaining += Math.max(0, MIN_LOOP_INTERVAL_MS - room.timeline.currentItem!.track.durationMs);
+    }
     const version = room.timeline.stateVersion;
     room.advanceTimer = setTimeout(this.safely('advance', () => {
       room.advanceTimer = undefined;
@@ -847,6 +892,12 @@ export class RoomManager {
       if (left !== null && left > 0) {
         // 定时器提前触发（时钟精度），补足剩余时长。
         this.scheduleAdvance(room);
+        return;
+      }
+      // 官方频道没人时不循环，走正常推进停到 STOPPED。
+      if (room.timeline.singleLoop && !(room.isOfficial && room.members.size === 0)) {
+        room.replay(this.now());
+        this.onTimelineChanged(room);
         return;
       }
       this.advanceAndBroadcast(room);
@@ -996,6 +1047,14 @@ export class RoomManager {
     if (expectedRoomId !== undefined && expectedRoomId !== room.roomId) {
       throw new ProtocolError('STALE_STATE', '房间已变化');
     }
+  }
+
+  private requireLoopAndPin(room: Room, uuid: string): void {
+    if (room.canLoopAndPin(uuid)) return;
+    throw new ProtocolError(
+      'PERMISSION_DENIED',
+      room.isOfficial ? '官方公共频道仅管理员可操作单曲循环与置顶' : '仅房主可操作单曲循环与置顶',
+    );
   }
 
   /** 播放控制权限 + 可选目标房间 / 乐观并发校验（roomId、expectedStateVersion）。 */

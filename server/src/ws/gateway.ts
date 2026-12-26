@@ -322,6 +322,8 @@ export class WsGateway {
         return ack(rooms.queueAddBatch(user, d));
       case C2S.QUEUE_REMOVE:
         return ack(rooms.queueRemove(user, d));
+      case C2S.QUEUE_PIN:
+        return ack(rooms.queuePin(user, d));
       case C2S.PLAYBACK_PLAY:
         return ack(rooms.play(user, d));
       case C2S.PLAYBACK_PAUSE:
@@ -332,6 +334,8 @@ export class WsGateway {
         return ack(rooms.skip(user, d));
       case C2S.PLAYBACK_VOTE_SKIP:
         return ack(rooms.voteSkip(user, d));
+      case C2S.PLAYBACK_SET_LOOP:
+        return ack(rooms.setLoop(user, d));
       case C2S.MEMBER_HEALTH_REPORT:
         return ack(rooms.reportHealth(user, d));
       // ---- 社交 ----

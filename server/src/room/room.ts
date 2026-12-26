@@ -104,6 +104,7 @@ export class Room {
       currentItem: null,
       anchorServerTimeMs: opts.nowMs,
       anchorPositionMs: 0,
+      singleLoop: false,
     };
   }
 
@@ -122,6 +123,11 @@ export class Room {
     // 官方频道没有房主，控播只归管理员；普通成员用投票切歌。
     if (this.isOfficial) return this.isAdmin(uuid);
     return this.isHost(uuid) || this.permissions.membersCanControl;
+  }
+
+  /** 单曲循环与置顶：仅房主 / 官方频道管理员，不随 `membersCanControl` 开放。 */
+  canLoopAndPin(uuid: string): boolean {
+    return this.isOfficial ? this.isAdmin(uuid) : this.isHost(uuid);
   }
 
   canAddQueue(uuid: string): boolean {
@@ -194,6 +200,16 @@ export class Room {
     return removed ?? null;
   }
 
+  /** 把待播项移到队首；返回是否移动，不在待播队列中返回 null。 */
+  pinQueued(itemId: string): boolean | null {
+    const idx = this.queue.findIndex((q) => q.itemId === itemId);
+    if (idx < 0) return null;
+    if (idx === 0) return false;
+    this.queue.unshift(...this.queue.splice(idx, 1));
+    this.queueVersion += 1;
+    return true;
+  }
+
   // ---------- 时间轴 ----------
 
   /** 指定服务端时刻的播放位置（播放中按锚点外推，封顶到曲目时长）。 */
@@ -211,6 +227,7 @@ export class Room {
     return Math.max(0, t.currentItem.track.durationMs - this.positionAt(nowMs));
   }
 
+  /** 单曲循环绑定当前队列项：同一项的播放 / 暂停 / Seek / 重播保留，换歌或停播自动关闭。 */
   private setTimeline(status: PlaybackStatus, item: QueueItem | null, positionMs: number, nowMs: number): void {
     this.timeline = {
       stateVersion: this.timeline.stateVersion + 1,
@@ -218,7 +235,21 @@ export class Room {
       currentItem: item,
       anchorServerTimeMs: nowMs,
       anchorPositionMs: item ? Math.min(Math.max(0, positionMs), item.track.durationMs) : 0,
+      singleLoop: item !== null && item.itemId === this.timeline.currentItem?.itemId && this.timeline.singleLoop === true,
     };
+  }
+
+  /** 开关单曲循环：锚点不变，只递增 stateVersion。没有当前曲目或状态未变时返回 false。 */
+  setSingleLoop(enabled: boolean): boolean {
+    const t = this.timeline;
+    if (!t.currentItem || t.singleLoop === enabled) return false;
+    this.timeline = { ...t, stateVersion: t.stateVersion + 1, singleLoop: enabled };
+    return true;
+  }
+
+  /** 单曲循环：当前曲目从头重播（itemId 不变，不动队列）。 */
+  replay(nowMs: number): void {
+    this.setTimeline('PLAYING', this.timeline.currentItem, 0, nowMs);
   }
 
   /** 生成一条兜底歌单曲目（不入队，直接作为当前曲目载入）。 */
