@@ -129,6 +129,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 init.add("currentTrack", Protocol.trackToJson(initial.currentTrack()));
                 init.addProperty("positionMs", Math.max(0, initial.positionMs()));
                 init.addProperty("status", initial.status().name());
+                if (initial.singleLoop()) init.addProperty("singleLoop", true);
             }
             JsonArray q = new JsonArray();
             initial.queue().forEach(t -> q.add(Protocol.trackToJson(t)));
@@ -283,6 +284,33 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         JsonObject d = new JsonObject();
         d.addProperty("itemId", itemId);
         return ack(Protocol.QUEUE_REMOVE, d);
+    }
+
+    @Override
+    public CompletableFuture<Void> queuePin(String itemId, String expectedRoomId) {
+        JsonObject d = new JsonObject();
+        d.addProperty("itemId", itemId);
+        return loopOrPin(Protocol.QUEUE_PIN, d, expectedRoomId);
+    }
+
+    @Override
+    public CompletableFuture<Void> setSingleLoop(boolean enabled, String expectedRoomId, String expectedItemId) {
+        JsonObject d = new JsonObject();
+        d.addProperty("enabled", enabled);
+        if (expectedItemId != null) d.addProperty("itemId", expectedItemId);
+        return loopOrPin(Protocol.PLAYBACK_SET_LOOP, d, expectedRoomId);
+    }
+
+    /** 旧同步服回 {@code UNKNOWN_OP} 时换成定稿提示，连接与房间状态不受影响。 */
+    private CompletableFuture<Void> loopOrPin(String op, JsonObject d, String expectedRoomId) {
+        RoomSnapshot cur = current;
+        if (cur != null && !cur.roomId().equals(expectedRoomId)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化"));
+        }
+        d.addProperty("roomId", expectedRoomId);
+        return ack(op, d).exceptionallyCompose(e -> CompletableFuture.failedFuture(
+                SyncException.hasCode(e, Protocol.UNKNOWN_OP)
+                        ? new SyncException(Protocol.UNKNOWN_OP, Messages.Room.LOOP_PIN_UNSUPPORTED) : cause(e)));
     }
 
     @Override

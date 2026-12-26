@@ -107,6 +107,8 @@ public abstract class BaseScreen extends Screen {
     private final List<Scroll> frameScrolls = new ArrayList<>();
     private final Deque<Rect> clips = new ArrayDeque<>();
     private final Map<String, Float> hoverAnim = new HashMap<>();
+    /** 本帧悬停提示（绘制时登记，最后画在最上层）。 */
+    private String tooltip;
     private long lastFrameNanos;
     private float frameDt;
 
@@ -191,6 +193,7 @@ public abstract class BaseScreen extends Screen {
         long now = System.nanoTime();
         frameDt = lastFrameNanos == 0 ? 0 : Math.min(0.1f, (now - lastFrameNanos) / 1e9f);
         lastFrameNanos = now;
+        tooltip = null;
         hits.clear();
         frameScrolls.clear();
         clips.clear();
@@ -199,7 +202,10 @@ public abstract class BaseScreen extends Screen {
         draw(g, delta);
         styleInputs();
         widgetsPass(g, mx, my, delta);
-        if (McBridge.currentScreen() == this) drawToast(g);
+        if (McBridge.currentScreen() == this) {
+            drawTooltip(g);
+            drawToast(g);
+        }
     }
 
     // ======================= 输入 =======================
@@ -609,6 +615,25 @@ public abstract class BaseScreen extends Screen {
 
     protected void background(Gfx g) {
         g.fill(0, 0, width, height, p.bg());
+    }
+
+    /** 鼠标悬停在 {@code r} 上时显示提示。 */
+    protected void tooltip(Rect r, String text) {
+        if (isHover(r)) tooltip = text;
+    }
+
+    private void drawTooltip(Gfx g) {
+        if (tooltip == null) return;
+        List<String> lines = g.wrap(tooltip, Math.min(200, width - 24), 3);
+        int w = 0;
+        for (String line : lines) w = Math.max(w, g.width(line));
+        w += 10;
+        int h = lines.size() * 10 + 6;
+        int x = Math.max(4, Math.min(mouseX + 8, width - w - 4));
+        int y = mouseY - h - 4 >= 4 ? mouseY - h - 4 : mouseY + 12;
+        g.nextLayer();
+        g.panel(new Rect(x, y, w, h), 3, p.surface(), p.border());
+        for (int i = 0; i < lines.size(); i++) g.text(lines.get(i), x + 5, y + 4 + i * 10, p.text());
     }
 
     private void drawToast(Gfx g) {

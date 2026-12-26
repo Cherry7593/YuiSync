@@ -174,13 +174,14 @@ public final class RoomController implements AutoCloseable {
         }
     }
 
-    /** 降级到本地私人房间，保留当前曲目、进度与队列。 */
+    /** 降级到本地私人房间，保留当前曲目、进度、队列与单曲循环。 */
     private void fallbackToLocal(RoomSnapshot last, String message) {
         active = local;
         if (last != null && last.timeline().currentItem() != null && last.timeline().status() != PlaybackStatus.STOPPED) {
             double pos = last.timeline().positionAt(online != null ? online.serverNowMs() : 0);
             local.seed(new RoomTransport.InitialState(last.timeline().currentItem().track(), (long) pos,
-                    last.timeline().status(), last.queue().stream().map(QueueItem::track).toList()));
+                    last.timeline().status(), last.queue().stream().map(QueueItem::track).toList(),
+                    last.timeline().singleLoop()));
         } else {
             local.reset();
             RoomSnapshot s = local.snapshot();
@@ -361,6 +362,16 @@ public final class RoomController implements AutoCloseable {
 
     public CompletableFuture<Void> queueRemove(String itemId) {
         return active.queueRemove(itemId);
+    }
+
+    /** 置顶待播歌曲（见 {@link RoomTransport#queuePin}）。 */
+    public CompletableFuture<Void> queuePin(String itemId, String expectedRoomId) {
+        return active.queuePin(itemId, expectedRoomId);
+    }
+
+    /** 开关单曲循环（见 {@link RoomTransport#setSingleLoop}）。 */
+    public CompletableFuture<Void> setSingleLoop(boolean enabled, String expectedRoomId, String expectedItemId) {
+        return active.setSingleLoop(enabled, expectedRoomId, expectedItemId);
     }
 
     public CompletableFuture<Void> play() {

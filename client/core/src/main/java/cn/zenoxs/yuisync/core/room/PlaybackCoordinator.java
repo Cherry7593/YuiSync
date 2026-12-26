@@ -83,9 +83,9 @@ final class PlaybackCoordinator {
             if (engine.track() != null) engine.stop();
             return;
         }
-        boolean changed = prev == null || prev.timeline().stateVersion() != tl.stateVersion()
-                || !Objects.equals(prev.roomId(), s.roomId()) || prev.local() != s.local()
-                || !Objects.equals(prev.timeline().currentItem(), tl.currentItem());
+        // 按播放内容而非 stateVersion 判断：开关单曲循环会推进版本但播放未变，重新对齐会打断正在缓冲的音频。
+        boolean changed = prev == null || !tl.samePlayback(prev.timeline())
+                || !Objects.equals(prev.roomId(), s.roomId()) || prev.local() != s.local();
         if (!s.queue().isEmpty()) source.prefetch(s.queue().get(0).track());
         if (changed) {
             drift.reset();

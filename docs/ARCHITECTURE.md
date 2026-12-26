@@ -66,6 +66,8 @@ flowchart LR
 
 - **不可播自动跳过**：私人房间由 `LocalRoomTransport` 核对当前队列项后推进，连续跳过 10 首或无下一首则停播并保留待播队列，成功播放或手动切歌、点歌重置。在线房间由 `RoomManager` 按当前队列项汇总在线成员上报，只有全员不可播才推进，连续最多 5 首。
 
+- **单曲循环**：状态放在 `PlaybackTimeline.singleLoop`，与当前队列项绑定，由时间轴更新统一维护（换歌即关闭），私人房间与在线房间规则一致。细则见 `docs/PROTOCOL.md` §4.7。
+
 - **单进程单容器架构**：Fastify HTTP（健康检查、认证挑战、公开房间只读列表）+ `ws` WebSocket 网关 + 内存 `RoomManager` + SQLite（`WAL` 模式持久化用户、好友、屏蔽关系与审计/限流基线）。
 - **无状态与有状态划分**：
   - **持久化到 SQLite**：`users`、`friendships`、`friend_requests`、`blocks`、`sessions`（短期令牌）。
@@ -160,6 +162,7 @@ interface PlaybackTimeline {
   currentItem: QueueItem | null;
   anchorServerTimeMs: number;     // 服务端 UTC 毫秒时间戳
   anchorPositionMs: number;       // 该时间戳对应的曲目播放位置
+  singleLoop?: boolean;           // 当前曲目播完后重播，换歌或停播即为 false
 }
 
 interface RoomMember {

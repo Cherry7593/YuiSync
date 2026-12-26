@@ -32,12 +32,16 @@ public final class Protocol {
     public static final String QUEUE_ADD = "QUEUE_ADD";
     public static final String QUEUE_ADD_BATCH = "QUEUE_ADD_BATCH";
     public static final String QUEUE_REMOVE = "QUEUE_REMOVE";
+    /** 待播歌曲移到队首 {@code { itemId, roomId? }}。 */
+    public static final String QUEUE_PIN = "QUEUE_PIN";
     public static final String PLAYBACK_PLAY = "PLAYBACK_PLAY";
     public static final String PLAYBACK_PAUSE = "PLAYBACK_PAUSE";
     public static final String PLAYBACK_SEEK = "PLAYBACK_SEEK";
     public static final String PLAYBACK_SKIP = "PLAYBACK_SKIP";
     /** 成员投票切当前曲目 {@code { itemId?, roomId? }}。 */
     public static final String PLAYBACK_VOTE_SKIP = "PLAYBACK_VOTE_SKIP";
+    /** 开关当前曲目的单曲循环 {@code { enabled, itemId?, roomId? }}。 */
+    public static final String PLAYBACK_SET_LOOP = "PLAYBACK_SET_LOOP";
     public static final String MEMBER_HEALTH_REPORT = "MEMBER_HEALTH_REPORT";
     // 社交（阶段四 B）
     public static final String FRIEND_LIST = "FRIEND_LIST";
@@ -125,7 +129,8 @@ public final class Protocol {
 
     public static PlaybackTimeline parseTimeline(JsonObject o) {
         return new PlaybackTimeline(num(o, "stateVersion"), PlaybackStatus.valueOf(str(o, "status")),
-                parseItem(o.get("currentItem")), num(o, "anchorServerTimeMs"), num(o, "anchorPositionMs"));
+                parseItem(o.get("currentItem")), num(o, "anchorServerTimeMs"), num(o, "anchorPositionMs"),
+                bool(o, "singleLoop", false));
     }
 
     public static RoomMember parseMember(JsonObject o) {

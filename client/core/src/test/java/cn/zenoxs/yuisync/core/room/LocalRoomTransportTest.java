@@ -137,4 +137,103 @@ class LocalRoomTransportTest {
                 java.util.concurrent.CompletionException.class, () -> room.queueAddBatch(List.of()).join());
         assertEquals("INVALID_PAYLOAD", ((cn.zenoxs.yuisync.core.sync.SyncException) empty.getCause()).code());
     }
+
+    private static String code(java.util.concurrent.CompletableFuture<?> f) {
+        var e = org.junit.jupiter.api.Assertions.assertThrows(java.util.concurrent.CompletionException.class, f::join);
+        return ((cn.zenoxs.yuisync.core.sync.SyncException) e.getCause()).code();
+    }
+
+    private java.util.concurrent.CompletableFuture<Void> loop(boolean on) {
+        return room.setSingleLoop(on, LocalRoomTransport.LOCAL_ROOM_ID, null);
+    }
+
+    private List<String> queueIds() {
+        return room.snapshot().queue().stream().map(q -> q.track().trackId()).toList();
+    }
+
+    @Test
+    void singleLoopReplaysOnNaturalEndUntilTurnedOff() throws Exception {
+        room.queueAddBatch(List.of(t("a", 1000), t("b", 60_000))).join();
+        RoomSnapshot before = last.get();
+        loop(true).join();
+        assertTrue(last.get().timeline().singleLoop());
+        assertTrue(last.get().timeline().samePlayback(before.timeline()), "开关循环不改变播放锚点");
+        long v = last.get().timeline().stateVersion();
+        now[0] += 1000;
+        cn.zenoxs.yuisync.core.testutil.Await.until("自然播完重播", 5000,
+                () -> last.get().timeline().stateVersion() > v);
+        RoomSnapshot again = last.get();
+        assertEquals(before.currentItem(), again.currentItem(), "重播同一队列项");
+        assertEquals(PlaybackStatus.PLAYING, again.timeline().status());
+        assertEquals(0, again.timeline().positionAt(now[0]), 1e-9);
+        assertEquals(before.queueVersion(), again.queueVersion(), "队列不动");
+
+        loop(false).join();
+        cn.zenoxs.yuisync.core.testutil.Await.until("关闭后切下一首", 5000,
+                () -> "b".equals(last.get().currentItem().track().trackId()));
+    }
+
+    @Test
+    void shortTrackReplaysAreAtLeastOneSecondApart() throws Exception {
+        List<Long> replays = new java.util.concurrent.CopyOnWriteArrayList<>();
+        room.setSink(s -> replays.add(System.nanoTime()));
+        room.seed(new RoomTransport.InitialState(t("half", 500), 0, PlaybackStatus.PLAYING, List.of(), true));
+        cn.zenoxs.yuisync.core.testutil.Await.until("重播两次", 5000, () -> replays.size() >= 3);
+        assertTrue(replays.get(2) - replays.get(1) >= 990_000_000L, "两次重播至少间隔 1 秒");
+    }
+
+    @Test
+    void singleLoopKeepsOnPauseAndSeekButEndsWhenTrackChanges() {
+        assertEquals("NOTHING_TO_PLAY", code(loop(true)));
+        loop(false).join();
+        room.queueAddBatch(List.of(t("a", 60_000), t("b", 60_000), t("c", 60_000))).join();
+        String local = LocalRoomTransport.LOCAL_ROOM_ID;
+        assertEquals("STALE_STATE", code(room.setSingleLoop(true, local, "l_99")));
+        assertEquals("STALE_STATE", code(room.setSingleLoop(true, "rm_other", null)));
+
+        room.setSingleLoop(true, local, room.snapshot().currentItem().itemId()).join();
+        room.pause().join();
+        room.seek(3000).join();
+        room.play().join();
+        assertTrue(room.snapshot().timeline().singleLoop());
+
+        RoomTransport.InitialState init = room.exportInitial();
+        assertTrue(init.singleLoop(), "升级 / 降级携带循环状态");
+        LocalRoomTransport other = new LocalRoomTransport(() -> now[0], timers, "Chryui");
+        other.seed(init);
+        assertTrue(other.snapshot().timeline().singleLoop());
+        assertEquals(3000, other.snapshot().timeline().positionAt(now[0]), 1e-9);
+
+        room.skip().join();
+        assertEquals("b", room.snapshot().currentItem().track().trackId());
+        org.junit.jupiter.api.Assertions.assertFalse(room.snapshot().timeline().singleLoop(), "手动切歌关闭");
+        loop(true).join();
+        room.reportHealth(room.snapshot(), cn.zenoxs.yuisync.core.model.PlaybackHealth.UNAVAILABLE_COPYRIGHT);
+        assertEquals("c", room.snapshot().currentItem().track().trackId(), "不可播时照常跳过，不会卡在循环里");
+        org.junit.jupiter.api.Assertions.assertFalse(room.snapshot().timeline().singleLoop());
+        loop(true).join();
+        room.skip().join();
+        assertEquals(PlaybackStatus.STOPPED, room.snapshot().timeline().status());
+        org.junit.jupiter.api.Assertions.assertFalse(room.snapshot().timeline().singleLoop(), "播空关闭");
+    }
+
+    @Test
+    void pinMovesQueuedTrackToNextWithoutTouchingPlayback() {
+        String local = LocalRoomTransport.LOCAL_ROOM_ID;
+        assertEquals("ITEM_NOT_FOUND", code(room.queuePin("l_1", local)), "空队列");
+        room.queueAddBatch(List.of(t("a", 60_000), t("b", 60_000), t("c", 60_000), t("d", 60_000))).join();
+        RoomSnapshot before = room.snapshot();
+        String d = before.queue().get(2).itemId();
+        room.queuePin(d, local).join();
+        assertEquals(List.of("d", "b", "c"), queueIds());
+        assertEquals(before.queueVersion() + 1, last.get().queueVersion());
+        assertEquals(before.timeline(), last.get().timeline());
+
+        room.queuePin(d, local).join();
+        assertEquals(before.queueVersion() + 1, room.snapshot().queueVersion(), "已在队首：空操作");
+        assertEquals("ITEM_NOT_FOUND", code(room.queuePin(before.currentItem().itemId(), local)));
+        assertEquals("STALE_STATE", code(room.queuePin(d, "rm_other")));
+        room.skip().join();
+        assertEquals("d", room.snapshot().currentItem().track().trackId());
+    }
 }

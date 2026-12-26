@@ -133,6 +133,17 @@ public final class Messages {
         public static final String VOTE_SKIP_CAST = "已投票切歌（%d/%d）";
         public static final String VOTE_SKIP_ALREADY = "你已投过切歌票（%d/%d）";
         public static final String VOTE_SKIP_PASSED = "投票通过，已切到下一首";
+        public static final String LOOP_OFF = "单曲循环";
+        public static final String LOOP_ON = "单曲循环：开";
+        public static final String LOOP_TIP = "开启后，当前歌曲播完会自动重播；再次点击关闭";
+        public static final String LOOP_ENABLED = "已开启单曲循环";
+        public static final String LOOP_DISABLED = "已关闭单曲循环";
+        public static final String PIN = "置顶";
+        public static final String PIN_TIP = "移到下一首播放";
+        public static final String PINNED = "已置顶，将在下一首播放";
+        public static final String LOOP_PIN_HOST_ONLY = "仅房主可操作单曲循环与置顶";
+        public static final String LOOP_PIN_ADMIN_ONLY = "官方公共频道仅管理员可操作单曲循环与置顶";
+        public static final String LOOP_PIN_UNSUPPORTED = "当前同步服暂不支持此操作";
         public static final String QUEUE_LIMIT_HINT = "每人最多排 %d 首";
         public static final String BACK_TO_LOBBY = "返回大厅";
         public static final String LEAVE = "离开房间";

@@ -87,10 +87,12 @@
 | `QUEUE_ADD` | 房主或 `membersCanAddQueue` | 添加 `TrackRef` 到队列；若当前空闲则自动切入播放并推进 `stateVersion`。受每人待播上限约束（§4.5），超限回 `ERROR { code: "MEMBER_QUEUE_LIMIT", limit }` |
 | `QUEUE_ADD_BATCH` | 房主或 `membersCanAddQueue` | 原子批量入队 `{ tracks: TrackRef[], roomId?, autoRefill? }`（携带 `roomId` 且与当前房间不符时回 `STALE_STATE`，防止切房后投错房间）（1..`maxQueueLength` 首）。先全量校验，任一曲目非法或含违禁字段则整批拒绝；再按剩余容量顺序入队，超出部分跳过（队列已满时回 `QUEUE_FULL`）。空闲房间自动起播第一首。整批入队只递增一次 `queueVersion`（若触发不可播切歌，出队另计），广播一次 `ROOM_QUEUE_UPDATE`，只消耗一次点歌限流配额，支持 `reqId` 幂等。ACK 附带 `{ itemIds, addedCount, skippedCount }`；受每人待播上限时按 `min(房间剩余容量, 个人剩余额度)` 截断，因个人上限截断时另附 `{ limitReason: "MEMBER_QUEUE_LIMIT", memberLimit }`，个人额度为 0 时回 `MEMBER_QUEUE_LIMIT`。旧服务端回 `UNKNOWN_OP` 时客户端自动降级为逐首 `QUEUE_ADD`；客户端按每帧最多 25 首且不超过 48KB 分片发送（远离 64KB 帧上限），每片携带 `roomId` |
 | `QUEUE_REMOVE` | 有控播权者（房主 / `membersCanControl` / 官方频道管理员）或点歌人本人 | 从队列移除指定 `itemId`（普通成员可撤回自己点、尚未开播的歌，不能删别人的）；移除当前曲目等价于切歌 |
+| `QUEUE_PIN` | 房主 / 官方频道管理员 | 置顶 `{ itemId, roomId? }`：把待播歌曲移到队首。详见 §4.7 |
 | `PLAYBACK_PLAY` / `PLAYBACK_PAUSE` | 房主或 `membersCanControl` | 切换播放/暂停，服务端冻结或重启 `anchorServerTimeMs` |
 | `PLAYBACK_SEEK` | 房主或 `membersCanControl` | 指定 `positionMs`，服务端校验范围 `[0, durationMs]` 并广播新时间轴 |
 | `PLAYBACK_SKIP` | 房主或 `membersCanControl` | 切至队列下一首（无下一首则进入 `STOPPED`）。播控操作均可携带 `expectedStateVersion`（过期回 `STALE_STATE`）与 `roomId`（与当前房间不符回 `STALE_STATE`） |
 | `PLAYBACK_VOTE_SKIP` | 任意成员 | 投票切当前曲目 `{ itemId?, roomId? }`（`itemId` 与当前曲目不符回 `STALE_STATE`）。详见 §4.6 |
+| `PLAYBACK_SET_LOOP` | 房主 / 官方频道管理员 | 开关单曲循环 `{ enabled, itemId?, roomId? }`。详见 §4.7 |
 | `MEMBER_HEALTH_REPORT` | 任意成员 | 上报 `{ roomId, itemId, health }`，切歌、恢复房间或状态变化时发送；忽略过期项，旧客户端缺少 `itemId` 时只更新展示 |
 
 播放中至少有一人在线，且每位在线成员均对当前 `itemId` 上报 `UNAVAILABLE_COPYRIGHT` 或 `UNAVAILABLE_VIP` 时，服务端切到待播队首或官方频道兜底曲目，广播正常队列与时间轴更新。断线占位不计入；没有下一首时等待补队。连续自动跳过最多 5 首，当前项收到 `READY` 或玩家手动切歌、点歌时重置；私人漫游补队标记 `autoRefill: true`，不重置。
@@ -105,11 +107,12 @@
       "status": "PLAYING",
       "currentItem": { "itemId": "q_9", "track": { "source": "netease", "trackId": "186016", "title": "...", "artists": ["..."], "durationMs": 245000 } },
       "anchorServerTimeMs": 1796750020000,
-      "anchorPositionMs": 42150
+      "anchorPositionMs": 42150,
+      "singleLoop": false
     }
   }
   ```
-- **自然播完推进**：服务端根据 `durationMs - anchorPositionMs` 设定定时器，到点自动切至队列下一首并递增 `stateVersion`（避免依赖客户端上报自然结束造成不同步或重复切歌）。
+- **自然播完推进**：服务端根据 `durationMs - anchorPositionMs` 设定定时器，到点自动切至队列下一首（开启单曲循环时重播本曲，见 §4.7）并递增 `stateVersion`（避免依赖客户端上报自然结束造成不同步或重复切歌）。
 - **周期校验**：客户端每 3 秒用本地已校准时钟计算 `expectedPos = anchorPositionMs + (estimatedServerNow - anchorServerTimeMs)`，与音频解码器真实输出位置对比：
   - `< 80ms`：忽略；
   - `80–350ms`：连续 2 次同向超限则做单次平滑重定位；
@@ -151,6 +154,18 @@
 - 达标：立即清零投票并切到下一首（官方频道会回落兜底歌单），广播 `ROOM_VOTE_SKIP_UPDATE { voteSkip: null }`、`ROOM_TIMELINE_UPDATE`（队列变化时还有 `ROOM_QUEUE_UPDATE`），ACK `passed: true`。
 - 任何切歌（自然播完、`PLAYBACK_SKIP`、移除当前曲目、停播）立即作废当前投票。
 - 成员离开或掉线（`RECONNECTING`）时移除其票并按新在线人数重算 `required`：已有票数达标则自动通过；投票人全部离开则清零；否则广播更新后的 `voteSkip`。成员加入 / 重连同样重算阈值。
+
+### 4.7 单曲循环与置顶（`PLAYBACK_SET_LOOP` / `QUEUE_PIN`）
+
+- **权限**：普通房间仅房主，官方频道仅管理员；`membersCanControl` 不放开这两项。越权回 `PERMISSION_DENIED`。私人房间由客户端 `LocalRoomTransport` 按同一规则在本机执行，不依赖同步服。
+- **状态**：循环状态是时间轴的可选字段 `PlaybackTimeline.singleLoop?: boolean`（缺失按 `false`），随 `ROOM_SNAPSHOT` 与 `ROOM_TIMELINE_UPDATE` 下发。开关时锚点不变，只递增 `stateVersion`；客户端不应因此重新加载音频。
+- **自然播完**：`singleLoop` 为 `true` 时重播同一个 `currentItem`（`itemId` 不变，`anchorPositionMs` 归零，`stateVersion` 递增），待播队列不变，进行中的投票保留到原定窗口结束。两次重播至少间隔 1 秒，避免极短曲目造成高频广播。
+- **自动关闭**：循环只绑定开启时的 `currentItem`。手动切歌、投票通过、移除当前曲目、全员不可播自动跳过、切到兜底歌单或停播，都会照常离开本曲并把 `singleLoop` 置为 `false`；暂停、继续、Seek、房主转移与断线重连保留。官方频道没人时不循环，播完即停。
+- **`PLAYBACK_SET_LOOP`**：ACK 附带 `{ singleLoop }`，重复设置为空操作。开启时没有当前曲目回 `NOTHING_TO_PLAY`，`itemId` 与当前曲目不符回 `STALE_STATE`；关闭总是成功。`enabled` 不是布尔值回 `INVALID_PAYLOAD`。
+- **`QUEUE_PIN`**：移动后递增一次 `queueVersion` 并广播 `ROOM_QUEUE_UPDATE`，时间轴不变。已在队首时为空操作；`itemId` 不在待播队列（不存在、空队列或正在播放）回 `ITEM_NOT_FOUND`。
+- 两者携带的 `roomId` 与当前房间不符时回 `STALE_STATE`。
+- **建房升级**：`ROOM_CREATE.initial` 可带 `singleLoop?: boolean`，与当前曲目一起延续；降级到私人房间时同样保留。
+- **兼容**：协议仍为 `v: 1`。旧客户端忽略 `singleLoop`，重播时按普通时间轴更新对齐；旧同步服回 `UNKNOWN_OP`，客户端提示「当前同步服暂不支持此操作」，房间与播放不受影响。
 
 ---
 

@@ -64,10 +64,10 @@ compose 默认只把端口发布到本机回环；公网部署请在前面放 HT
 - `TIME_PING { t0 }` → `TIME_PONG { t0, t1, t2 }`（`t1` 收帧时刻，`t2` 发帧前时刻）。
 - **请求响应**：带 `reqId` 的请求，`ROOM_CREATE` / `ROOM_JOIN` / `ROOM_RESUME` 回 `ROOM_SNAPSHOT`，`FRIEND_LIST` / `LOBBY_SNAPSHOT` 回同名帧，其他房间操作回 `ACK { op, stateVersion, queueVersion, ... }`、社交操作回 `ACK { op, ...结果 }`，失败回 `ERROR { code, message, op }`，均携带同一 `reqId`。广播事件不带 `reqId`。
 - **幂等**：同一连接内重复的 `reqId` 直接重放首次响应、不重复执行（每连接缓存最近 64 个）。客户端重连后状态追赶统一走 `ROOM_RESUME` 快照。
-- **版本号**：`timeline.stateVersion` 仅在时间轴变化（切歌/播放/暂停/Seek/自然播完）时单调递增；队列变化递增独立的 `queueVersion`，通过 `ROOM_QUEUE_UPDATE { queueVersion, queue }` 全量下发。
+- **版本号**：`timeline.stateVersion` 仅在时间轴变化（切歌/播放/暂停/Seek/自然播完/开关单曲循环）时单调递增；队列变化递增独立的 `queueVersion`，通过 `ROOM_QUEUE_UPDATE { queueVersion, queue }` 全量下发。
 - **乐观并发**：播放控制可选携带 `expectedStateVersion`，不匹配返回 `STALE_STATE`（防止两人同时切歌连跳两首）。
 - **队列语义**：`queue` 只含待播项，当前曲目在 `timeline.currentItem`。`QUEUE_REMOVE` 移除当前曲目等价于切歌（房主 / 点歌人 / 有控制权者）；移除待播项：有控制权者可删任意条，普通成员只能撤回自己点的。
-- **建房升级**：`ROOM_CREATE { name?, visibility?: FRIENDS|PUBLIC, permissions?, initial?: { currentTrack, positionMs, status: PLAYING|PAUSED, queue: TrackRef[] } }`。
+- **建房升级**：`ROOM_CREATE { name?, visibility?: FRIENDS|PUBLIC, permissions?, initial?: { currentTrack, positionMs, status: PLAYING|PAUSED, queue: TrackRef[], singleLoop?: boolean } }`。
 - **成员在线态**：`RoomMember` 额外带 `presence: ONLINE | RECONNECTING`。断线后 30s 宽限内保留占位且不换房主；超时移除（`ROOM_MEMBER_LEAVE.reason = TIMEOUT`），房主按「在线成员中最早加入者」顺位转移（`ROOM_HOST_CHANGED`）。房间无成员后 60s 回收，期间凭房间码回来可接管。
 - **禁止负载**：所有操作（含 `AUTH` / `TIME_PING`）先整帧扫描，任意层级出现 `cookie` / `MUSIC_U` / `url` / `streamUrl` 等字段，或值中出现 `MUSIC_U=`、音频文件直链，以 `FORBIDDEN_PAYLOAD` 拒绝；房间名、歌名、歌手名在去除控制字符后不允许包含任何链接；`TrackRef` 白名单重建，未知字段丢弃，`coverUrl` 仅允许 https 图片地址。
 - **连接顶替**：被新连接顶替的旧连接在关闭握手期间发来的帧一律丢弃。

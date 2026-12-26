@@ -120,6 +120,12 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
         return (isOfficial ? isAdmin(uuid) : isHost(uuid)) || permissions.membersCanControl();
     }
 
+    /** 可操作单曲循环与置顶：房主 / 官方频道管理员，不随成员控播开关放开。 */
+    public boolean canLoopAndPin(String uuid) {
+        if (local) return true;
+        return isOfficial ? isAdmin(uuid) : isHost(uuid);
+    }
+
     public boolean canAddQueue(String uuid) {
         if (local) return true;
         if (isOfficial) return isAdmin(uuid) || permissions.membersCanAddQueue();

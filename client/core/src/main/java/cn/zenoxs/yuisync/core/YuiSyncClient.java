@@ -340,6 +340,16 @@ public final class YuiSyncClient implements AutoCloseable {
         return rooms.queueRemove(itemId);
     }
 
+    /** 置顶待播歌曲（下一首播放）；房间已变化则 STALE_STATE 失败。 */
+    public CompletableFuture<Void> pinInQueue(String itemId, String expectedRoomId) {
+        return rooms.queuePin(itemId, expectedRoomId);
+    }
+
+    /** 开关当前曲目的单曲循环；房间或曲目已变化则 STALE_STATE 失败。 */
+    public CompletableFuture<Void> setSingleLoop(boolean enabled, String expectedRoomId, String expectedItemId) {
+        return rooms.setSingleLoop(enabled, expectedRoomId, expectedItemId);
+    }
+
     /** 房主修改在线房间设置（null 项不改）。 */
     public CompletableFuture<Void> updateRoomSettings(String name, String visibility, RoomPermissions.Patch permissions) {
         return rooms.updateSettings(name, visibility, permissions);

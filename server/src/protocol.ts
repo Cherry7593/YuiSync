@@ -24,12 +24,16 @@ export const C2S = {
   QUEUE_ADD: 'QUEUE_ADD',
   QUEUE_ADD_BATCH: 'QUEUE_ADD_BATCH',
   QUEUE_REMOVE: 'QUEUE_REMOVE',
+  /** 把待播歌曲移到队首（下一首播放）。 */
+  QUEUE_PIN: 'QUEUE_PIN',
   PLAYBACK_PLAY: 'PLAYBACK_PLAY',
   PLAYBACK_PAUSE: 'PLAYBACK_PAUSE',
   PLAYBACK_SEEK: 'PLAYBACK_SEEK',
   PLAYBACK_SKIP: 'PLAYBACK_SKIP',
   /** 成员投票切当前曲目（公共频道 / 公开房秩序）。 */
   PLAYBACK_VOTE_SKIP: 'PLAYBACK_VOTE_SKIP',
+  /** 开关当前曲目的单曲循环。 */
+  PLAYBACK_SET_LOOP: 'PLAYBACK_SET_LOOP',
   MEMBER_HEALTH_REPORT: 'MEMBER_HEALTH_REPORT',
   // ---- 阶段四：社交 ----
   FRIEND_LIST: 'FRIEND_LIST',
@@ -157,6 +161,8 @@ export interface PlaybackTimeline {
   currentItem: QueueItem | null;
   anchorServerTimeMs: number;
   anchorPositionMs: number;
+  /** 当前曲目自然播完后重播；只对 `currentItem` 有效，换歌或停播即为 false。 */
+  singleLoop?: boolean;
 }
 
 export interface RoomMemberView {
