@@ -35,6 +35,8 @@ public final class LocalRoomTransport implements RoomTransport {
     private final String selfName;
     private final List<QueueItem> queue = new ArrayList<>();
     private long queueVersion;
+    /** 本地时间轴版本单调递增，重置或降级时用首个版本作为新一代房间的下界。 */
+    private long lifecycleStartVersion;
     private PlaybackTimeline timeline;
     private long itemSeq;
     private ScheduledFuture<?> advanceTimer;
@@ -152,6 +154,7 @@ public final class LocalRoomTransport implements RoomTransport {
         } else {
             setTimeline(PlaybackStatus.STOPPED, null, 0);
         }
+        lifecycleStartVersion = timeline.stateVersion();
         publish();
     }
 
@@ -166,6 +169,7 @@ public final class LocalRoomTransport implements RoomTransport {
         queue.clear();
         queueVersion++;
         setTimeline(PlaybackStatus.STOPPED, null, 0);
+        lifecycleStartVersion = timeline.stateVersion();
         snapshot = build();
     }
 
@@ -206,6 +210,14 @@ public final class LocalRoomTransport implements RoomTransport {
         if (timeline.currentItem() == null) advance();
         publish();
         return done(null);
+    }
+
+    /** 校验与入队共用 leave/reset 的锁；同一代内的正常切歌、暂停不会使补歌失效。 */
+    synchronized CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, RoomSnapshot origin) {
+        if (origin.timeline().stateVersion() < lifecycleStartVersion) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "私人房间已变化，未加入歌曲"));
+        }
+        return queueAddBatch(tracks, origin.roomId(), true);
     }
 
     @Override

@@ -214,12 +214,7 @@ class OfficialChannelSyncTest {
             PersonalFmController fm = new PersonalFmController(new PersonalFmController.FmSource() {
                 public List<NeteaseTrack> fetch() { return List.of(); }
                 public void trash(long id) { throw new AssertionError(); }
-            }, new PersonalFmController.RoomOps() {
-                public CompletableFuture<BatchAddResult> addTracks(String id, List<TrackRef> tracks) {
-                    return alice.addTracks(tracks, id);
-                }
-                public CompletableFuture<Void> skip(String id, long version) { return alice.skip(id, version); }
-            }, Runnable::run, notices::add, System::currentTimeMillis);
+            }, PersonalFmController.RoomOps.forRooms(alice.rooms()), Runnable::run, notices::add, System::currentTimeMillis);
             alice.rooms().addSnapshotListener(s -> fm.onRoomSnapshot(s, alice.selfUuid()));
             assertTrue(fm.start(snap(alice), alice.selfUuid()));
 

@@ -323,8 +323,12 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** 私人漫游自动续歌，不重置连续不可播护栏。 */
-    public CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, String expectedRoomId) {
-        return active.queueAddBatch(tracks, expectedRoomId, true);
+    public CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, RoomSnapshot origin) {
+        RoomTransport target = active;
+        if (origin.local() != (target == local)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"));
+        }
+        return target == local ? local.refillQueue(tracks, origin) : target.queueAddBatch(tracks, origin.roomId(), true);
     }
 
     public CompletableFuture<Void> queueRemove(String itemId) {

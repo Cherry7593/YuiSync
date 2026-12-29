@@ -78,7 +78,7 @@ class UnavailableSkipTest {
         assertEquals(11, opens.size());
         assertEquals(10, Collections.frequency(notices, Messages.SKIPPED_COPYRIGHT));
         assertEquals("blocked-11", rooms.snapshot().queue().get(0).track().trackId());
-        rooms.refillQueue(List.of(track("vip")), "local").join();
+        rooms.refillQueue(List.of(track("vip")), rooms.snapshot()).join();
         assertEquals(PlaybackStatus.STOPPED, rooms.activeTransport().snapshot().timeline().status());
         rooms.queueAdd(track("free")).join();
         Await.until("手动加歌恢复跳过", 3000, () -> engine.state() == PlaybackState.PLAYING);

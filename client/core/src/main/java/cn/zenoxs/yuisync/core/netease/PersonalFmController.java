@@ -5,6 +5,7 @@ import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.room.BatchAddException;
 import cn.zenoxs.yuisync.core.room.BatchAddResult;
+import cn.zenoxs.yuisync.core.room.RoomController;
 import cn.zenoxs.yuisync.core.room.RoomSnapshot;
 import cn.zenoxs.yuisync.core.sync.SyncException;
 import cn.zenoxs.yuisync.core.ui.RoomView;
@@ -49,11 +50,25 @@ public final class PersonalFmController {
 
     /** 房间操作（生产实现转发给当前房间控制器）。 */
     public interface RoomOps {
-        /** 只往 {@code roomId} 房间批量点歌；房间已变化须以 {@code SyncException("STALE_STATE")} 失败。 */
-        CompletableFuture<BatchAddResult> addTracks(String roomId, List<TrackRef> tracks);
+        /** 只往发起拉取时的房间补歌；切房或私人房间已重置时以 STALE_STATE 失败。 */
+        CompletableFuture<BatchAddResult> addTracks(RoomSnapshot origin, List<TrackRef> tracks);
 
         /** 乐观并发切歌：已不在该房间或时间轴版本已变化须以 STALE_STATE 失败。 */
         CompletableFuture<Void> skip(String roomId, long expectedStateVersion);
+
+        static RoomOps forRooms(RoomController rooms) {
+            return new RoomOps() {
+                @Override
+                public CompletableFuture<BatchAddResult> addTracks(RoomSnapshot origin, List<TrackRef> tracks) {
+                    return rooms.refillQueue(tracks, origin);
+                }
+
+                @Override
+                public CompletableFuture<Void> skip(String roomId, long expectedStateVersion) {
+                    return rooms.skip(roomId, expectedStateVersion);
+                }
+            };
+        }
     }
 
     public static FmSource of(NeteaseClient client) {
@@ -196,12 +211,12 @@ public final class PersonalFmController {
     }
 
     private void refill(long gen) {
-        String roomId;
+        RoomSnapshot origin;
         synchronized (this) {
             if (gen != generation || !active || loading) return;
             loading = true;
             lastFillMs = clock.getAsLong();
-            roomId = boundRoomId;
+            origin = lastSnap;
         }
         background.execute(() -> {
             List<NeteaseTrack> got;
@@ -228,7 +243,7 @@ public final class PersonalFmController {
             }
             CompletableFuture<BatchAddResult> f;
             try {
-                f = room.addTracks(roomId, picks);
+                f = room.addTracks(origin, picks);
             } catch (RuntimeException e) {
                 f = CompletableFuture.failedFuture(e);
             }

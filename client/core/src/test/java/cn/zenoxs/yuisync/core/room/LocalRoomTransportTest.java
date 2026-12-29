@@ -96,6 +96,22 @@ class LocalRoomTransportTest {
     }
 
     @Test
+    void refillSurvivesPlaybackChangesButNotSeedOrReset() {
+        var origin = room.snapshot();
+        room.queueAdd(t("first", 60_000)).join();
+        room.pause().join();
+        assertEquals(1, room.refillQueue(List.of(t("next", 60_000)), origin).join().addedCount());
+        var current = room.snapshot();
+        room.seed(room.exportInitial());
+        assertTrue(room.refillQueue(List.of(t("stale", 60_000)), current).isCompletedExceptionally());
+        var seeded = room.snapshot();
+        room.reset();
+        assertTrue(room.refillQueue(List.of(t("stale", 60_000)), seeded).isCompletedExceptionally());
+        assertNull(room.snapshot().currentItem());
+        assertTrue(room.snapshot().queue().isEmpty());
+    }
+
+    @Test
     void exportAndSeedKeepTrackProgressAndQueue() {
         room.queueAdd(t("tone-a", 120_000)).join();
         room.queueAdd(t("tone-b", 120_000)).join();
