@@ -1,14 +1,12 @@
 import type { IncomingMessage } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import { type WebSocket, WebSocketServer } from 'ws';
+import { AUTH_REQUIRED, encode, rejectUpgrade, SocketGroup, type Peer } from '../ws/transport.js';
 import {
   findForbiddenContent,
   isObject,
-  parseEnvelope,
   PROTOCOL_VERSION,
-  ProtocolError,
   type Envelope,
-  type ErrorCode,
 } from '../protocol.js';
 import type { RoomChangeObserver, RoomManager } from '../room/room-manager.js';
 import type { Room } from '../room/room.js';
@@ -27,22 +25,13 @@ export const BRIDGE_OP = {
   CHANNEL_TRACK: 'BRIDGE_CHANNEL_TRACK',
   /** S2C：`{ updates: Array<{ uuid, listening: PlayerListeningView | null }> }`。 */
   PLAYER_LISTENING: 'BRIDGE_PLAYER_LISTENING',
-  ERROR: 'ERROR',
-} as const;
-
-export const BRIDGE_CLOSE_CODES = {
-  AUTH_REQUIRED: 4401,
-  SHUTDOWN: 1001,
 } as const;
 
 const MAX_FRAME_BYTES = 16 * 1024;
 
-interface BridgeConn {
-  ws: WebSocket;
+interface BridgeConn extends Peer {
   ip: string;
   authed: boolean;
-  alive: boolean;
-  authTimer: NodeJS.Timeout | undefined;
 }
 
 export interface BridgeGatewayOptions {
@@ -63,8 +52,7 @@ export interface BridgeGatewayOptions {
  */
 export class BridgeGateway implements RoomChangeObserver {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
-  private readonly conns = new Set<BridgeConn>();
-  private heartbeat: NodeJS.Timeout | undefined;
+  private readonly sockets: SocketGroup<BridgeConn>;
   private closed = false;
 
   private lastChannel: string | null = null;
@@ -74,20 +62,13 @@ export class BridgeGateway implements RoomChangeObserver {
   private flushScheduled = false;
 
   constructor(private readonly opts: BridgeGatewayOptions) {
-    if (opts.auth.enabled) {
-      this.heartbeat = setInterval(() => this.beat(), opts.heartbeatIntervalMs);
-    }
+    // 桥接慢消费者断开后通过重连快照恢复。
+    this.sockets = new SocketGroup(opts, 4 * 1024 * 1024);
   }
 
   /** 已建立（含未认证）的桥接连接数。 */
   get connectionCount(): number {
-    return this.conns.size;
-  }
-
-  get authenticatedCount(): number {
-    let n = 0;
-    for (const c of this.conns) if (c.authed) n += 1;
-    return n;
+    return this.sockets.clients.size;
   }
 
   /** 由玩家网关的 upgrade 路由转交。 */
@@ -133,90 +114,46 @@ export class BridgeGateway implements RoomChangeObserver {
   close(): void {
     if (this.closed) return;
     this.closed = true;
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    this.heartbeat = undefined;
-    for (const conn of this.conns) {
-      if (conn.authTimer) clearTimeout(conn.authTimer);
-      conn.ws.close(BRIDGE_CLOSE_CODES.SHUTDOWN, 'server shutdown');
-      conn.ws.terminate();
-    }
-    this.conns.clear();
+    this.sockets.close();
     this.resetCache();
     this.wss.close();
   }
 
-  // ---------------------------------------------------------------------------
-
   private onConnection(ws: WebSocket, ip: string, preAuthed: boolean): void {
-    const conn: BridgeConn = { ws, ip, authed: false, alive: true, authTimer: undefined };
-    this.conns.add(conn);
-    ws.on('pong', () => {
-      conn.alive = true;
+    const conn: BridgeConn = { ws, ip, authed: false, alive: true };
+    this.sockets.track(conn, {
+      message: (env) => this.onMessage(conn, env),
+      badFrame: () => {
+        if (!conn.authed) ws.close(AUTH_REQUIRED, 'auth required');
+      },
+      close: () => {
+        if (!this.hasAuthed()) this.resetCache();
+      },
+      error: (err) => this.opts.onInternalError?.(err, 'BRIDGE_MESSAGE'),
     });
-    ws.on('message', (data: RawData, isBinary: boolean) => {
-      conn.alive = true;
-      if (isBinary) {
-        this.sendError(conn, 'BAD_FRAME', '仅支持 UTF-8 JSON 文本帧');
-        if (!conn.authed) ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth required');
-        return;
-      }
-      try {
-        this.onMessage(conn, rawToString(data));
-      } catch (err) {
-        this.opts.onInternalError?.(err, 'BRIDGE_MESSAGE');
-        ws.terminate();
-      }
-    });
-    ws.on('close', () => this.onClose(conn));
-    ws.on('error', () => ws.terminate());
-
-    if (preAuthed) {
-      this.markAuthed(conn);
-    } else {
-      conn.authTimer = setTimeout(() => {
-        conn.authTimer = undefined;
-        if (!conn.authed) ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth timeout');
-      }, this.opts.authTimeoutMs);
-    }
+    if (preAuthed) this.markAuthed(conn);
   }
 
-  private onClose(conn: BridgeConn): void {
-    if (conn.authTimer) clearTimeout(conn.authTimer);
-    conn.authTimer = undefined;
-    this.conns.delete(conn);
-    // 最后一条已认证连接断开：停止追踪，下次认证时从实时状态重建。
-    if (!this.hasAuthed()) this.resetCache();
-  }
-
-  private onMessage(conn: BridgeConn, raw: string): void {
-    if (conn.ws.readyState !== WebSocket.OPEN) return;
-    let env: Envelope;
-    try {
-      env = parseEnvelope(raw);
-    } catch (err) {
-      if (err instanceof ProtocolError) this.sendError(conn, err.code, err.message);
-      if (!conn.authed) conn.ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth required');
-      return;
-    }
+  private onMessage(conn: BridgeConn, env: Envelope): void {
     const forbidden = findForbiddenContent(env.d);
     if (forbidden) {
-      this.sendError(conn, 'FORBIDDEN_PAYLOAD', `负载包含禁止内容: ${forbidden}`, env.reqId);
-      if (!conn.authed) conn.ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth required');
+      this.sockets.sendError(conn, 'FORBIDDEN_PAYLOAD', `负载包含禁止内容: ${forbidden}`, env.reqId);
+      if (!conn.authed) conn.ws.close(AUTH_REQUIRED, 'auth required');
       return;
     }
 
     if (!conn.authed) {
       if (env.op !== BRIDGE_OP.AUTH) {
-        this.sendError(conn, 'NOT_AUTHENTICATED', '请先发送 BRIDGE_AUTH 或携带 Authorization 头', env.reqId);
-        conn.ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth required');
+        this.sockets.sendError(conn, 'NOT_AUTHENTICATED', '请先发送 BRIDGE_AUTH 或携带 Authorization 头', env.reqId);
+        conn.ws.close(AUTH_REQUIRED, 'auth required');
         return;
       }
       const token = isObject(env.d) && typeof env.d.token === 'string' ? env.d.token : '';
       const result = this.opts.auth.check(token, conn.ip);
       if (result !== 'ok') {
-        if (result === 'rate_limited') this.sendError(conn, 'RATE_LIMITED', '鉴权失败过多，请稍后再试', env.reqId);
-        else this.sendError(conn, 'AUTH_FAILED', '桥接令牌无效', env.reqId);
-        conn.ws.close(BRIDGE_CLOSE_CODES.AUTH_REQUIRED, 'auth failed');
+        if (result === 'rate_limited') this.sockets.sendError(conn, 'RATE_LIMITED', '鉴权失败过多，请稍后再试', env.reqId);
+        else this.sockets.sendError(conn, 'AUTH_FAILED', '桥接令牌无效', env.reqId);
+        conn.ws.close(AUTH_REQUIRED, 'auth failed');
         return;
       }
       this.markAuthed(conn, env.reqId);
@@ -227,19 +164,18 @@ export class BridgeGateway implements RoomChangeObserver {
       case BRIDGE_OP.SNAPSHOT:
         // 先把挂起的增量推给所有连接，再给请求方全量快照，保证缓存与快照一致。
         this.flush();
-        this.send(conn, encode(BRIDGE_OP.SNAPSHOT, bridgeStatus(this.opts.rooms), env.reqId));
+        this.sockets.send(conn, encode(BRIDGE_OP.SNAPSHOT, bridgeStatus(this.opts.rooms), env.reqId));
         return;
       case BRIDGE_OP.AUTH:
-        this.sendError(conn, 'BAD_FRAME', '已认证，无需重复 BRIDGE_AUTH', env.reqId);
+        this.sockets.sendError(conn, 'BAD_FRAME', '已认证，无需重复 BRIDGE_AUTH', env.reqId);
         return;
       default:
-        this.sendError(conn, 'UNKNOWN_OP', `未知操作: ${env.op}`, env.reqId);
+        this.sockets.sendError(conn, 'UNKNOWN_OP', `未知操作: ${env.op}`, env.reqId);
     }
   }
 
   private markAuthed(conn: BridgeConn, reqId?: string): void {
-    if (conn.authTimer) clearTimeout(conn.authTimer);
-    conn.authTimer = undefined;
+    this.sockets.authenticated(conn);
     // 先把挂起增量推给已有连接（新连接尚未认证，不会收到），再按实时状态重建缓存。
     this.flush();
     conn.authed = true;
@@ -247,7 +183,7 @@ export class BridgeGateway implements RoomChangeObserver {
     this.lastChannel = JSON.stringify(channelTrackEvent(this.opts.rooms));
     this.lastListening.clear();
     for (const p of status.listeningPlayers) this.lastListening.set(p.uuid, JSON.stringify(p));
-    this.send(conn, encode(BRIDGE_OP.SNAPSHOT, status, reqId));
+    this.sockets.send(conn, encode(BRIDGE_OP.SNAPSHOT, status, reqId));
   }
 
   private flush(): void {
@@ -290,49 +226,11 @@ export class BridgeGateway implements RoomChangeObserver {
   }
 
   private hasAuthed(): boolean {
-    for (const c of this.conns) if (c.authed) return true;
+    for (const c of this.sockets.clients) if (c.authed) return true;
     return false;
   }
 
-  private beat(): void {
-    for (const conn of this.conns) {
-      if (!conn.alive) {
-        conn.ws.terminate();
-        continue;
-      }
-      conn.alive = false;
-      if (conn.ws.readyState === WebSocket.OPEN) conn.ws.ping();
-    }
-  }
-
   private broadcast(frame: string): void {
-    for (const conn of this.conns) if (conn.authed) this.send(conn, frame);
+    for (const conn of this.sockets.clients) if (conn.authed) this.sockets.send(conn, frame);
   }
-
-  private sendError(conn: BridgeConn, code: ErrorCode, message: string, reqId?: string): void {
-    this.send(conn, encode(BRIDGE_OP.ERROR, { code, message }, reqId));
-  }
-
-  private send(conn: BridgeConn, frame: string): void {
-    if (conn.ws.readyState !== WebSocket.OPEN) return;
-    // 消费端长期不读时断开，重连快照恢复，不无限积压增量。
-    if (conn.ws.bufferedAmount > 4 * 1024 * 1024) conn.ws.terminate();
-    else conn.ws.send(frame);
-  }
-}
-
-function rejectUpgrade(socket: Duplex, status: number, text: string, extraHeaders = ''): void {
-  socket.end(`HTTP/1.1 ${status} ${text}\r\n${extraHeaders}Connection: close\r\nContent-Length: 0\r\n\r\n`);
-}
-
-function encode(op: string, d: unknown, reqId?: string): string {
-  const env: Envelope = { v: PROTOCOL_VERSION, op, ts: Date.now(), d };
-  if (reqId !== undefined) env.reqId = reqId;
-  return JSON.stringify(env);
-}
-
-function rawToString(data: RawData): string {
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
-  return data.toString('utf8');
 }

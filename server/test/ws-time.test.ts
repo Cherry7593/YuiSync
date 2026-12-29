@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { WebSocket } from 'ws';
-import { startServer, TestClient, type Started } from './helpers.js';
+import { devLogin, startServer, TestClient, type Started } from './helpers.js';
 
 describe('WebSocket 信封与 NTP 对时', () => {
   let s: Started;
@@ -33,6 +33,22 @@ describe('WebSocket 信封与 NTP 对时', () => {
     const unknown = await c.request('NOPE', {});
     assert.equal(unknown.d.code, 'UNKNOWN_OP');
     await c.close();
+  });
+
+  test('二进制帧拒绝策略按通道隔离，玩家仍能在期限内认证', async (t) => {
+    const local = await startServer({ bridgeToken: 'loopback-test' });
+    t.after(() => local.server.close());
+    const player = await TestClient.connect(local.wsUrl);
+    const bridge = await TestClient.connect(local.wsUrl.replace('/ws?', '/bridge/ws?'));
+    for (const client of [player, bridge]) {
+      client.ws.send(Buffer.from('{}'));
+      assert.equal((await client.next('ERROR')).d.code, 'BAD_FRAME');
+    }
+    assert.equal((await bridge.waitClose()).code, 4401);
+    const { token } = await devLogin(local.httpUrl, 'Binary');
+    assert.equal((await player.request('AUTH', { token })).op, 'AUTH_OK');
+    assert.equal(local.server.gateway.connectionCount, 1);
+    await player.close();
   });
 
   test('AUTH_OK 携带 serverTimeMs，TIME_PING/TIME_PONG 往返满足 NTP 公式', async () => {
