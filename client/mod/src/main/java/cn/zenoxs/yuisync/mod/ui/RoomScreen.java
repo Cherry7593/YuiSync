@@ -8,6 +8,7 @@ import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.RoomMember;
 import cn.zenoxs.yuisync.core.model.RoomPermissions;
 import cn.zenoxs.yuisync.core.model.TrackRef;
+import cn.zenoxs.yuisync.core.netease.FavoritesStore;
 import cn.zenoxs.yuisync.core.netease.NeteaseClient;
 import cn.zenoxs.yuisync.core.netease.NeteasePlaylist;
 import cn.zenoxs.yuisync.core.netease.NeteaseTrack;
@@ -19,6 +20,7 @@ import cn.zenoxs.yuisync.core.ui.Labels;
 import cn.zenoxs.yuisync.core.ui.LyricDisplay;
 import cn.zenoxs.yuisync.core.ui.Palette;
 import cn.zenoxs.yuisync.core.ui.Rect;
+import cn.zenoxs.yuisync.core.ui.RoomLayout;
 import cn.zenoxs.yuisync.core.ui.RoomView;
 import cn.zenoxs.yuisync.core.ui.TimeFormat;
 import cn.zenoxs.yuisync.mod.McBridge;
@@ -33,13 +35,14 @@ import java.util.List;
 import java.util.Map;
 import java.util.OptionalLong;
 import java.util.Set;
+import java.util.UUID;
 
 /**
- * 界面二：音乐房间（私人 / 好友 / 公开统一界面）。左：封面 + 播控 + 歌词；中：搜歌点歌 + 共同队列 + 我的歌单 + 私人漫游；
+ * 界面二：音乐房间（私人 / 好友 / 公开统一界面）。左：封面 + 播控 + 歌词；中：搜歌点歌 + 共同队列 + 我的歌单 + 私人漫游 + 我的收藏；
  * 右：成员 + 邀请 + 房主设置。全部只读 {@link RoomSnapshot} 与内存状态，操作异步提交。
  */
 public final class RoomScreen extends BaseScreen {
-    private enum Tab { QUEUE, RESULTS, PLAYLISTS, FM }
+    private enum Tab { QUEUE, RESULTS, PLAYLISTS, FM, FAVORITES }
 
     private static Tab lastTab = Tab.QUEUE;
     private static final int MAX_W = 780;
@@ -73,6 +76,11 @@ public final class RoomScreen extends BaseScreen {
     /** 单曲循环 / 置顶请求在途，防止重复提交。 */
     private boolean loopBusy;
     private boolean pinBusy;
+    /** 正在落盘的收藏操作（账号/网易云 ID），防止重复提交。 */
+    private final Set<String> favoriteBusy = new HashSet<>();
+    /** 双击保护：落盘很快，第二击可能落在已翻转的按钮或上移的下一首上。 */
+    private static final long FAVORITE_CLICK_GAP_MS = 300;
+    private long favoriteClickAt;
 
     public RoomScreen(YuiSyncSession session) {
         super(session, Messages.Room.SHARED_QUEUE);
@@ -89,6 +97,7 @@ public final class RoomScreen extends BaseScreen {
             if (dragItem == null && s != null && s.currentItem() != null) dragItem = s.roomId() + "/" + s.currentItem().itemId();
         }, this::commitSeek);
         session.ncm().ensureAccount();
+        session.retryFavorites();
     }
 
     @Override
@@ -277,7 +286,10 @@ public final class RoomScreen extends BaseScreen {
             iconButton(g, next, "next", canControl && hasAnything, () -> after(client().skip(), null));
         }
         y += 30;
-        drawLoop(g, s, self, track != null, cx, y - 4, iw);
+        RoomLayout.PlayerActions actions = RoomLayout.playerActions(ix, y - 4, iw, btnW(g, Messages.Room.LOOP_ON),
+                btnW(g, Messages.Favorites.REMOVE));
+        drawLoop(g, s, self, track != null, actions.loop());
+        drawFavorite(g, track, actions.favorite());
         y += 20;
         if (showVoteProgress) {
             g.textCentered(g.trim(RoomView.voteLabel(s), iw), cx, y, p.textDim());
@@ -342,11 +354,9 @@ public final class RoomScreen extends BaseScreen {
     }
 
     /** 单曲循环开关：所有成员可见状态；无权限时置灰，点击给出权限提示。 */
-    private void drawLoop(Gfx g, RoomSnapshot s, String self, boolean active, int cx, int y, int maxW) {
+    private void drawLoop(Gfx g, RoomSnapshot s, String self, boolean active, Rect r) {
         String denied = RoomView.loopPinDenied(s, self);
         boolean on = RoomView.singleLoop(s);
-        int w = Math.min(maxW, btnW(g, Messages.Room.LOOP_ON));
-        Rect r = new Rect(cx - w / 2, y, w, BTN_H);
         button(g, r, RoomView.loopLabel(s), on ? Btn.PRIMARY : Btn.SECONDARY, denied == null && active && !loopBusy, () -> {
             loopBusy = true;
             client().setSingleLoop(!on, s.roomId(), s.currentItem().itemId()).whenComplete((v, e) -> McBridge.onMain(() -> {
@@ -357,6 +367,31 @@ public final class RoomScreen extends BaseScreen {
         });
         if (denied != null) hit(r, () -> session.toastError(denied));
         tooltip(r, denied == null ? Messages.Room.LOOP_TIP : denied);
+    }
+
+    /** 收藏 / 取消收藏当前歌曲：只写本机，与房间权限无关；操作绑定本帧显示的账号与曲目，切歌或切账号后不会误存。 */
+    private void drawFavorite(Gfx g, TrackRef track, Rect r) {
+        UUID account = session.accountId();
+        FavoritesStore.View fav = session.favorites(account);
+        long id = FavoritesStore.songId(track);
+        boolean on = fav.contains(track);
+        // 读取失败时仍可点击：会重读文件，仍读不了则提示检查本地文件。
+        boolean enabled = id > 0 && fav.state() != FavoritesStore.State.LOADING && !favoriteBusy.contains(account + "/" + id);
+        button(g, r, on ? Messages.Favorites.REMOVE : Messages.Favorites.ADD, Btn.SECONDARY, enabled,
+                () -> setFavorite(account, track, !on));
+        tooltip(r, Messages.Favorites.LOCAL_ONLY);
+    }
+
+    private void setFavorite(UUID account, TrackRef track, boolean on) {
+        long now = System.currentTimeMillis();
+        if (Math.abs(now - favoriteClickAt) < FAVORITE_CLICK_GAP_MS) return;
+        String key = account + "/" + FavoritesStore.songId(track);
+        if (!favoriteBusy.add(key)) return;
+        favoriteClickAt = now;
+        session.setFavorite(account, track, on).whenComplete((v, e) -> McBridge.onMain(() -> {
+            favoriteBusy.remove(key);
+            if (e != null) session.toastError(e);
+        }));
     }
 
     /** 置顶按钮；无权限时置灰，点击给出权限提示。 */
@@ -440,13 +475,19 @@ public final class RoomScreen extends BaseScreen {
         button(g, new Rect(box.right() + 4, col.y() + 1, sw, BTN_H), Messages.Room.SEARCH, Btn.PRIMARY, true, this::doSearch);
 
         int ty = col.y() + 24;
-        int tx = col.x();
         int qCount = s.queue().size();
         boolean qPulse = System.currentTimeMillis() - queuePulseAt <= QUEUE_PULSE_MS;
-        tx = tabLabel(g, tx, ty, Labels.TAB_QUEUE, Tab.QUEUE, false, qCount, qPulse);
-        tx = tabLabel(g, tx, ty, Labels.TAB_RESULTS, Tab.RESULTS, false, 0, false);
-        tx = tabLabel(g, tx, ty, Messages.Room.MY_PLAYLISTS, Tab.PLAYLISTS, false, 0, false);
-        tabLabel(g, tx, ty, Labels.TAB_FM, Tab.FM, session.ncm().fm().active(), 0, false);
+        boolean fmOn = session.ncm().fm().active();
+        // 小窗口一行放不下时换行，避免压到右栏。
+        List<Rect> tabs = RoomLayout.tabs(col.x(), ty, col.w(), 15, List.of(tabW(g, Labels.TAB_QUEUE, false, qCount),
+                tabW(g, Labels.TAB_RESULTS, false, 0), tabW(g, Messages.Room.MY_PLAYLISTS, false, 0),
+                tabW(g, Labels.TAB_FM, fmOn, 0), tabW(g, Messages.Favorites.TITLE, false, 0)));
+        tabLabel(g, tabs.get(0), Labels.TAB_QUEUE, Tab.QUEUE, false, qCount, qPulse);
+        tabLabel(g, tabs.get(1), Labels.TAB_RESULTS, Tab.RESULTS, false, 0, false);
+        tabLabel(g, tabs.get(2), Messages.Room.MY_PLAYLISTS, Tab.PLAYLISTS, false, 0, false);
+        tabLabel(g, tabs.get(3), Labels.TAB_FM, Tab.FM, fmOn, 0, false);
+        tabLabel(g, tabs.get(4), Messages.Favorites.TITLE, Tab.FAVORITES, false, 0, false);
+        ty = tabs.get(4).y();
         g.fill(col.x(), ty + 14, col.right(), ty + 15, p.border());
 
         // 批量点歌：列表一变（切 Tab / 新搜索结果 / 换歌单）就清空勾选并退出多选。
@@ -472,6 +513,7 @@ public final class RoomScreen extends BaseScreen {
             case RESULTS -> drawResults(g, s, self, view, y0);
             case PLAYLISTS -> drawPlaylists(g, s, self, view, y0);
             case FM -> drawFm(g, s, self, view, y0);
+            case FAVORITES -> drawFavorites(g, s, self, view, y0);
         };
         endScroll(g, listScroll, y - y0);
     }
@@ -544,20 +586,29 @@ public final class RoomScreen extends BaseScreen {
         for (int[] pt : pts) g.fill(x + pt[0], y + pt[1] - 1, x + pt[0] + 1, y + pt[1] + 1, c);
     }
 
-    private int tabLabel(Gfx g, int x, int y, String label, Tab t, boolean indicator, int badgeCount, boolean pulse) {
+    private static int tabW(Gfx g, String label, boolean indicator, int badgeCount) {
+        return g.width(label) + 12 + (indicator ? 5 : 0) + (badgeCount > 0 ? g.width(String.valueOf(badgeCount)) + 10 : 0);
+    }
+
+    private void tabLabel(Gfx g, Rect cell, String label, Tab t, boolean indicator, int badgeCount, boolean pulse) {
+        int x = cell.x();
+        int y = cell.y();
+        int w = cell.w();
+        // 标签被压窄时收缩左右内边距，文字与角标保持完整。
+        int pad = Math.max(1, 6 - (tabW(g, label, indicator, badgeCount) - w + 1) / 2);
         String badge = badgeCount > 0 ? String.valueOf(badgeCount) : null;
         int bw = badge == null ? 0 : g.width(badge) + 8;
-        int w = g.width(label) + 12 + (indicator ? 5 : 0) + (badge == null ? 0 : bw + 2);
         Rect r = new Rect(x, y, w, 14);
         boolean sel = tab == t;
         boolean hover = hit(r, () -> {
             if (tab != t) {
                 tab = t;
                 listScroll.reset();
+                if (t == Tab.FAVORITES) session.retryFavorites();
             }
         });
-        g.text(label, x + 6, y + 3, sel ? p.text() : hover ? p.text() : p.textDim());
-        int right = x + 6 + g.width(label);
+        g.text(label, x + pad, y + 3, sel ? p.text() : hover ? p.text() : p.textDim());
+        int right = x + pad + g.width(label);
         if (badge != null) {
             int bx = right + 3;
             int bg = pulse ? p.online() : (sel ? Palette.alpha(p.accent(), 0.22) : p.hover());
@@ -567,7 +618,6 @@ public final class RoomScreen extends BaseScreen {
         }
         if (indicator) dot(g, right + 2, y + 2, p.accent());
         if (sel) g.fill(x + 4, y + 13, x + w - 4, y + 15, p.accent());
-        return x + w;
     }
 
     private int drawQueue(Gfx g, RoomSnapshot s, String self, Rect v, int y) {
@@ -693,15 +743,9 @@ public final class RoomScreen extends BaseScreen {
                 tx = x + 15;
                 right = r.right() - 4;
             } else {
-                String key = t.ref().key();
-                boolean pending = addingKeys.contains(key);
-                Long okAt = recentlyAddedAt.get(key);
-                boolean justAdded = okAt != null && System.currentTimeMillis() - okAt <= ADDED_BADGE_MS;
-                String btnText = pending ? "…" : justAdded ? Labels.ADDED : Labels.ADD;
-                Btn style = justAdded ? Btn.SUCCESS : Btn.SECONDARY;
-                int aw = Math.max(btnW(g, Labels.ADD), btnW(g, btnText));
+                int aw = addW(g, t.ref());
                 Rect add = new Rect(r.right() - 3 - aw, y + 3, aw, BTN_H);
-                button(g, add, btnText, style, canQueue && !pending, () -> addTrack(t.ref()));
+                addButton(g, add, t.ref(), canQueue);
                 right = add.x() - 6;
             }
             if (t.vipOnly()) tx += tag(g, tx, y + 5, Labels.VIP, p.accent(), Palette.alpha(p.accent(), 0.16)) + 4;
@@ -711,6 +755,83 @@ public final class RoomScreen extends BaseScreen {
             int tw = g.text(t.ref().title(), tx, y + 7, titleMax, p.text());
             if (!sub.isEmpty() && avail - tw > 24) g.text(" · " + sub, tx + tw, y + 7, avail - tw, p.textDim());
             y += 23;
+        }
+        return y;
+    }
+
+    /** 单曲「点歌」按钮文案：提交中 / 刚加入 / 点歌。 */
+    private String addLabel(TrackRef ref) {
+        if (addingKeys.contains(ref.key())) return "…";
+        return justAdded(ref) ? Labels.ADDED : Labels.ADD;
+    }
+
+    private boolean justAdded(TrackRef ref) {
+        Long okAt = recentlyAddedAt.get(ref.key());
+        return okAt != null && System.currentTimeMillis() - okAt <= ADDED_BADGE_MS;
+    }
+
+    private int addW(Gfx g, TrackRef ref) {
+        return Math.max(btnW(g, Labels.ADD), btnW(g, addLabel(ref)));
+    }
+
+    private void addButton(Gfx g, Rect r, TrackRef ref, boolean canQueue) {
+        boolean pending = addingKeys.contains(ref.key());
+        button(g, r, addLabel(ref), !pending && justAdded(ref) ? Btn.SUCCESS : Btn.SECONDARY, canQueue && !pending, () -> addTrack(ref));
+    }
+
+    /** 我的收藏：只读本机内存视图；点歌仍按房间权限，已知不可播的歌保留并提示。 */
+    private int drawFavorites(Gfx g, RoomSnapshot s, String self, Rect v, int y) {
+        UUID account = session.accountId();
+        FavoritesStore.View fav = session.favorites(account);
+        int x = v.x() + 4;
+        int w = v.w() - 8;
+        String count = String.valueOf(fav.tracks().size());
+        int headW = g.width(Messages.Favorites.TITLE) + 4 + g.width(count);
+        g.text(Messages.Favorites.TITLE, x, y + 4, w, p.text());
+        if (fav.state() == FavoritesStore.State.READY && headW <= w) {
+            g.text(count, x + g.width(Messages.Favorites.TITLE) + 4, y + 4, p.textDim());
+        }
+        if (headW + 10 + g.width(Messages.Favorites.LOCAL_ONLY) <= w) {
+            g.textRight(Messages.Favorites.LOCAL_ONLY, x + w, y + 4, p.textDim());
+            y += 16;
+        } else {
+            y = lines(g, Messages.Favorites.LOCAL_ONLY, x, y + 16, w, p.textDim()) + 4;
+        }
+        if (fav.state() == FavoritesStore.State.LOADING) {
+            g.text("…", x, y + 4, p.textDim());
+            return y + 18;
+        }
+        if (fav.state() == FavoritesStore.State.FAILED) return lines(g, Messages.Favorites.READ_FAILED, x, y + 4, w, p.danger()) + 4;
+        if (fav.tracks().isEmpty()) return lines(g, Messages.Favorites.EMPTY, x, y + 4, w, p.textDim()) + 4;
+        boolean canQueue = RoomView.canQueue(s, self);
+        for (NeteaseTrack t : fav.tracks()) {
+            RoomLayout.FavoriteRow row = RoomLayout.favoriteRow(v.x(), y, v.w() - 4, addW(g, t.ref()));
+            y = row.row().bottom() + 1;
+            if (row.row().bottom() <= v.y() || row.row().y() >= v.bottom()) continue;
+            if (hit(row.row(), null)) g.round(row.row(), 2, p.hover());
+            boolean unplayable = session.ncm().knownUnavailable(t.id());
+            String sub = unplayable ? Messages.Favorites.UNPLAYABLE : RoomView.artists(t.ref());
+            Rect text = row.text();
+            int titleMax = sub.isEmpty() ? text.w() : Math.max(text.w() * 7 / 10, text.w() - g.width(" · " + sub));
+            int tw = g.text(t.ref().title(), text.x(), text.y(), titleMax, unplayable ? p.textDim() : p.text());
+            if (!sub.isEmpty() && text.w() - tw > 24) g.text(" · " + sub, text.x() + tw, text.y(), text.w() - tw, p.textDim());
+            if (unplayable) tooltip(row.row(), Messages.Favorites.UNPLAYABLE);
+            addButton(g, row.add(), t.ref(), canQueue);
+            Rect rm = row.remove();
+            boolean busyRow = favoriteBusy.contains(account + "/" + t.id());
+            boolean h = hit(rm, busyRow ? null : () -> setFavorite(account, t.ref(), false)) && !busyRow;
+            if (h) g.round(rm, 2, p.border());
+            g.cross(rm.x() + (rm.w() - 6) / 2, rm.y() + 4, 6, h ? p.danger() : p.textDim());
+            tooltip(rm, Messages.Favorites.REMOVE);
+        }
+        return y;
+    }
+
+    /** 折行绘制，返回末行下方 y。 */
+    private int lines(Gfx g, String s, int x, int y, int w, int color) {
+        for (String line : g.wrap(s, w, 5)) {
+            g.text(line, x, y, color);
+            y += 10;
         }
         return y;
     }

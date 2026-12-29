@@ -11,6 +11,7 @@ import cn.zenoxs.yuisync.core.model.TrackRef;
 import java.io.IOException;
 import java.net.http.HttpClient;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
 /**
@@ -27,7 +28,14 @@ public final class NeteaseMusicSource implements MusicSourceProvider {
 
     private final NeteaseClient client;
     private final HttpAudioSource stream;
-    private final Map<Long, CachedUrl> resolved = new ConcurrentHashMap<>();
+    /** 当前登录态的取流结论；登录态变化时整组替换，在途的旧请求只会写进被丢弃的旧对象。 */
+    private volatile Resolutions current = new Resolutions();
+
+    private static final class Resolutions {
+        final Map<Long, CachedUrl> urls = new ConcurrentHashMap<>();
+        /** 最近一次取流判定为不可播的歌曲。 */
+        final Set<Long> unavailable = ConcurrentHashMap.newKeySet();
+    }
 
     public NeteaseMusicSource(NeteaseClient client, HttpClient http, AudioCache cache) {
         this.client = client;
@@ -47,17 +55,30 @@ public final class NeteaseMusicSource implements MusicSourceProvider {
     }
 
     private PlayableUrl resolve(long id) throws IOException, InterruptedException {
-        CachedUrl c = resolved.get(id);
+        Resolutions res = current;
+        CachedUrl c = res.urls.get(id);
         long now = System.currentTimeMillis();
         if (c != null && now - c.atMs() < RESOLVE_TTL_MS) return c.url();
-        PlayableUrl u = client.resolvePlayable(id);
-        resolved.put(id, new CachedUrl(u, now));
+        PlayableUrl u;
+        try {
+            u = client.resolvePlayable(id);
+        } catch (TrackUnavailableException e) {
+            res.unavailable.add(id);
+            throw e;
+        }
+        res.unavailable.remove(id);
+        res.urls.put(id, new CachedUrl(u, now));
         return u;
     }
 
     /** 登录状态变化后清除解析缓存（VIP 权益随账号变化）。 */
     public void invalidate() {
-        resolved.clear();
+        current = new Resolutions();
+    }
+
+    /** 本机已确认这首歌暂时不可播（仅用于提示，不主动请求接口；重新取流成功或登录态变化后恢复）。 */
+    public boolean knownUnavailable(long id) {
+        return current.unavailable.contains(id);
     }
 
     @Override

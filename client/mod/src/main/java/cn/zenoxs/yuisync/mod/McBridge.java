@@ -15,6 +15,7 @@ import net.minecraft.network.protocol.game.ServerboundChatCommandPacket;
 import net.minecraft.sounds.SoundEvents;
 
 import java.nio.file.Path;
+import java.util.UUID;
 
 /** Minecraft 版本相关的极薄桥接：会话握手、聊天提示、目录、界面切换。 */
 public final class McBridge {
@@ -121,6 +122,11 @@ public final class McBridge {
 
     public static String username() {
         return Minecraft.getInstance().getUser().getName();
+    }
+
+    /** 当前游戏账号 UUID（离线账号为按名字派生的 UUID）。 */
+    static UUID profileId() {
+        return Minecraft.getInstance().getUser().getProfileId();
     }
 
     static Path gameDir() {

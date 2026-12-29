@@ -242,6 +242,11 @@ public final class NeteaseState {
         }));
     }
 
+    /** 本机已确认这首歌暂时不可播（只读内存，不请求网络）。 */
+    public boolean knownUnavailable(long id) {
+        return source.knownUnavailable(id);
+    }
+
     // ======================= 我的歌单 =======================
 
     public List<NeteasePlaylist> playlists() {

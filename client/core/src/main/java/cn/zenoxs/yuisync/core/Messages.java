@@ -165,6 +165,21 @@ public final class Messages {
         public static final String VIS_PUBLIC = "公开房间";
     }
 
+    /** 我的收藏（本机）。 */
+    public static final class Favorites {
+        private Favorites() {
+        }
+
+        public static final String ADD = "收藏";
+        public static final String REMOVE = "取消收藏";
+        public static final String TITLE = "我的收藏";
+        public static final String LOCAL_ONLY = "仅保存在本机";
+        public static final String EMPTY = "还没有收藏，播放时点一下收藏吧";
+        public static final String SAVE_FAILED = "收藏保存失败，请重试";
+        public static final String READ_FAILED = "收藏读取失败，请检查本地文件";
+        public static final String UNPLAYABLE = "这首歌暂时无法播放";
+    }
+
     /** MC 服务端插件联动（{@code yuisync:bridge}）。 */
     public static final class Bridge {
         private Bridge() {
