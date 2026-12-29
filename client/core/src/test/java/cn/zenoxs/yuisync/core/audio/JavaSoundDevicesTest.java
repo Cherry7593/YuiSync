@@ -122,6 +122,29 @@ class JavaSoundDevicesTest {
         }
     }
 
+    @Test
+    void closingFromAudioThreadRejectsLaterQueriesWithoutWaitingForItself() throws Exception {
+        AudioEngine engine = new AudioEngine(MemoryPcmSource.playable(),
+                new JavaSoundOutput(200, "", new FakeDevices()));
+        var closed = new java.util.concurrent.CompletableFuture<Void>();
+        engine.setListener(new AudioEngine.Listener() {
+            @Override public void onStateChanged(PlaybackState state, TrackRef track) {
+                if (state == PlaybackState.PLAYING) {
+                    engine.close();
+                    closed.complete(null);
+                }
+            }
+        });
+        try {
+            engine.load(new TrackRef("test", "mem", "test", List.of(), 10_000), () -> 0, true);
+            closed.get(1, TimeUnit.SECONDS);
+            assertTrue(engine.audioDevice(null).isCompletedExceptionally());
+            assertTrue(engine.audioDevice("USB").isCompletedExceptionally());
+        } finally {
+            engine.close();
+        }
+    }
+
     private static final class FakeDevices extends JavaSoundDevices {
         final List<Mixer.Info> opened = new ArrayList<>();
         int enumerations, starts, closes;
