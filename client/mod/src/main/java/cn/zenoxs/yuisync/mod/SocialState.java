@@ -16,20 +16,22 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.Supplier;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * 大厅 / 好友界面的社交数据（主线程读写）。推送在同步网络线程到达后统一投递回主线程；列表按需刷新并做最小间隔节流。
  */
-public final class SocialState implements SocialListener {
+public final class SocialState {
     private static final long LOBBY_REFRESH_MS = 8_000;
 
     private final YuiSyncSession session;
     private SocialApi attached;
+    private SessionListener listener;
     private Lobby lobby;
     private FriendList friendList;
     private final List<RequestView> incoming = new ArrayList<>();
-    private final Set<String> ignoredInvites = new HashSet<>();
+    private final java.util.Map<String, Long> ignoredInvites = new java.util.HashMap<>();
     /** 已发出且未过期的邀请：roomId/uuid → 过期时间。 */
     private final java.util.Map<String, Long> invitedUntil = new java.util.HashMap<>();
     /** 正在处理（等待 ACK）的好友申请。 */
@@ -45,12 +47,18 @@ public final class SocialState implements SocialListener {
     /** 绑定当前连接的社交接口（连接 / 切换同步服后调用，主线程）。 */
     void attach(SocialApi api) {
         if (api == attached) return;
-        if (attached != null) attached.removeListener(this);
+        if (attached != null) attached.removeListener(listener);
+        listener = new SessionListener();
+        lobbyAtMs = 0;
+        lobbyLoading = friendsLoading = false;
+        ignoredInvites.clear();
+        invitedUntil.clear();
+        busyRequests.clear();
         attached = api;
         lobby = null;
         friendList = null;
         incoming.clear();
-        if (api != null) api.addListener(this);
+        if (api != null) api.addListener(listener);
     }
 
     private SocialApi api() {
@@ -80,9 +88,10 @@ public final class SocialState implements SocialListener {
         if (api == null || lobbyLoading || !connected()) return;
         lobbyLoading = true;
         lobbyAtMs = System.currentTimeMillis();
-        api.lobby().whenComplete((l, e) -> McBridge.onMain(() -> {
+        SessionListener owner = listener;
+        api.lobby().whenComplete((l, e) -> owner.post(() -> {
             lobbyLoading = false;
-            if (e == null && api == attached) lobby = l;
+            if (e == null) lobby = l;
         }));
     }
 
@@ -90,9 +99,10 @@ public final class SocialState implements SocialListener {
         SocialApi api = api();
         if (api == null || friendsLoading || !connected()) return;
         friendsLoading = true;
-        api.friendList().whenComplete((fl, e) -> McBridge.onMain(() -> {
+        SessionListener owner = listener;
+        api.friendList().whenComplete((fl, e) -> owner.post(() -> {
             friendsLoading = false;
-            if (e == null && api == attached) {
+            if (e == null) {
                 friendList = fl;
                 incoming.clear();
                 incoming.addAll(fl.incomingRequests());
@@ -131,19 +141,24 @@ public final class SocialState implements SocialListener {
         String current = session.client().rooms().inOnlineRoom() ? session.client().rooms().snapshot().roomId() : null;
         List<InviteView> out = new ArrayList<>();
         for (InviteView i : api.pendingInvites()) {
-            if (!ignoredInvites.contains(i.inviteId()) && !java.util.Objects.equals(i.roomId(), current)) out.add(i);
+            if (!ignoredInvites.containsKey(i.inviteId()) && !java.util.Objects.equals(i.roomId(), current)) out.add(i);
         }
         return out;
     }
 
     public void ignoreInvite(InviteView i) {
-        ignoredInvites.add(i.inviteId());
+        SocialApi api = api();
+        if (api == null) return;
+        long now = api.serverNowMs();
+        ignoredInvites.values().removeIf(until -> until > 0 && until <= now);
+        ignoredInvites.put(i.inviteId(), i.expiresAtMs());
     }
 
     /** 本房间已邀请且邀请尚未过期的好友（按钮显示「已邀请」；过期后可再次邀请）。 */
     public boolean invited(String roomId, String uuid) {
+        SocialApi api = api();
         Long until = invitedUntil.get(roomId + "/" + uuid);
-        return until != null && until > System.currentTimeMillis();
+        return api != null && until != null && until > api.serverNowMs();
     }
 
     /** 申请正在提交中（按钮置灰，防重复点击）。 */
@@ -157,135 +172,114 @@ public final class SocialState implements SocialListener {
 
     // ======================= 操作 =======================
 
-    private <T> void run(Supplier<CompletableFuture<T>> op, Runnable onOk, String okToast) {
+    private <T> void run(Function<SocialApi, CompletableFuture<T>> op, Consumer<T> success, String requestId) {
         SocialApi api = api();
         if (api == null) {
             session.toast(Messages.Lobby.SYNC_DISCONNECTED);
             return;
         }
+        if (requestId != null && !busyRequests.add(requestId)) return;
+        SessionListener owner = listener;
         CompletableFuture<T> f;
         try {
-            f = op.get();
+            f = op.apply(api);
         } catch (RuntimeException e) {
-            session.toastError(e);
-            return;
+            f = CompletableFuture.failedFuture(e);
         }
-        f.whenComplete((v, e) -> McBridge.onMain(() -> {
-            if (e != null) {
-                session.toastError(e);
-                return;
-            }
-            if (onOk != null) onOk.run();
-            if (okToast != null) session.toast(okToast);
+        f.whenComplete((v, e) -> owner.post(() -> {
+            if (requestId != null) busyRequests.remove(requestId);
+            if (e != null) session.toastError(e);
+            else success.accept(v);
         }));
     }
 
     public void sendRequest(String name, Runnable onOk) {
         if (name == null || name.isBlank()) return;
-        run(() -> api().sendFriendRequest(name.trim()), () -> {
+        run(api -> api.sendFriendRequest(name.trim()), result -> {
             refreshFriends();
             if (onOk != null) onOk.run();
-        }, "已发送好友申请");
+            session.toast("已发送好友申请");
+        }, null);
     }
 
     /** 收到 ACK 后才移除申请；失败时保留条目可重试。 */
     public void accept(RequestView r) {
-        respond(r, () -> api().acceptFriendRequest(r.requestId()));
+        respond(r, api -> api.acceptFriendRequest(r.requestId()));
     }
 
     public void reject(RequestView r) {
-        respond(r, () -> api().rejectFriendRequest(r.requestId()));
+        respond(r, api -> api.rejectFriendRequest(r.requestId()));
     }
 
-    private <T> void respond(RequestView r, Supplier<CompletableFuture<T>> op) {
-        if (!busyRequests.add(r.requestId())) return;
-        SocialApi api = api();
-        if (api == null) {
-            busyRequests.remove(r.requestId());
-            session.toast(Messages.Lobby.SYNC_DISCONNECTED);
-            return;
-        }
-        CompletableFuture<T> f;
-        try {
-            f = op.get();
-        } catch (RuntimeException e) {
-            busyRequests.remove(r.requestId());
-            session.toastError(e);
-            return;
-        }
-        f.whenComplete((v, e) -> McBridge.onMain(() -> {
-            busyRequests.remove(r.requestId());
-            if (e != null) {
-                session.toastError(e);
-                return;
-            }
+    private <T> void respond(RequestView r, Function<SocialApi, CompletableFuture<T>> op) {
+        run(op, result -> {
             incoming.removeIf(x -> x.requestId().equals(r.requestId()));
             refreshFriends();
-        }));
+        }, r.requestId());
     }
 
     public void remove(FriendView f) {
-        run(() -> api().removeFriend(f.uuid()), this::refreshFriends, null);
+        run(api -> api.removeFriend(f.uuid()), v -> refreshFriends(), null);
     }
 
     public void block(FriendView f) {
-        run(() -> api().block(f.uuid()), this::refreshFriends, null);
+        run(api -> api.block(f.uuid()), v -> refreshFriends(), null);
     }
 
     public void unblock(String uuid) {
-        run(() -> api().unblock(uuid), this::refreshFriends, null);
+        run(api -> api.unblock(uuid), v -> refreshFriends(), null);
     }
 
     public void setPrivacy(Boolean allowRequests, Boolean share) {
-        run(() -> api().updatePrivacy(allowRequests, share), this::refreshFriends, null);
+        run(api -> api.updatePrivacy(allowRequests, share), v -> refreshFriends(), null);
     }
 
     public void invite(String roomId, FriendView f) {
-        SocialApi api = api();
-        if (api == null) {
-            session.toast(Messages.Lobby.SYNC_DISCONNECTED);
-            return;
+        run(api -> api.inviteToRoom(f.uuid()), r -> {
+            long now = attached.serverNowMs();
+            invitedUntil.values().removeIf(t -> t <= now);
+            invitedUntil.put(roomId + "/" + f.uuid(), r.expiresAtMs() > 0 ? r.expiresAtMs() : now + 60_000);
+        }, null);
+    }
+
+    /** 每次绑定使用独立监听器；已经排入主线程的旧连接事件不能写入新服状态。 */
+    private final class SessionListener implements SocialListener {
+        private void post(Runnable task) {
+            McBridge.onMain(() -> {
+                if (listener == this && attached == session.client().social()) task.run();
+            });
         }
-        api.inviteToRoom(f.uuid()).whenComplete((r, e) -> McBridge.onMain(() -> {
-            if (e != null) {
-                session.toastError(e);
-                return;
-            }
-            long until = r.expiresAtMs() > 0 ? r.expiresAtMs() : System.currentTimeMillis() + 60_000;
-            invitedUntil.values().removeIf(t -> t < System.currentTimeMillis());
-            invitedUntil.put(roomId + "/" + f.uuid(), until);
-        }));
-    }
 
-    // ======================= 推送（同步线程 → 主线程） =======================
+        @Override
+        public void onFriendRequestReceived(RequestView request) {
+            post(() -> {
+                incoming.removeIf(x -> x.requestId().equals(request.requestId()));
+                incoming.add(request);
+                session.notice(request.fromName() + " 想加你为好友");
+            });
+        }
 
-    @Override
-    public void onFriendRequestReceived(RequestView request) {
-        McBridge.onMain(() -> {
-            incoming.removeIf(x -> x.requestId().equals(request.requestId()));
-            incoming.add(request);
-        });
-        session.notice(request.fromName() + " 想加你为好友");
-    }
+        @Override
+        public void onFriendUpdated(FriendView friend) {
+            post(SocialState.this::refreshFriends);
+        }
 
-    @Override
-    public void onFriendUpdated(FriendView friend) {
-        McBridge.onMain(this::refreshFriends);
-    }
+        @Override
+        public void onFriendRemoved(String uuid) {
+            post(SocialState.this::refreshFriends);
+        }
 
-    @Override
-    public void onFriendRemoved(String uuid) {
-        McBridge.onMain(this::refreshFriends);
-    }
+        @Override
+        public void onFriendPresence(FriendView friend) {
+            post(() -> lobbyAtMs = 0);
+        }
 
-    @Override
-    public void onFriendPresence(FriendView friend) {
-        McBridge.onMain(() -> lobbyAtMs = 0);
-    }
-
-    @Override
-    public void onInviteReceived(InviteView invite) {
-        session.notice(invite.fromName() + " 邀请你加入「" + (invite.roomName() == null ? "好友房间" : invite.roomName()) + "」");
-        McBridge.onMain(() -> lobbyAtMs = 0);
+        @Override
+        public void onInviteReceived(InviteView invite) {
+            post(() -> {
+                lobbyAtMs = 0;
+                session.notice(invite.fromName() + " 邀请你加入「" + (invite.roomName() == null ? "好友房间" : invite.roomName()) + "」");
+            });
+        }
     }
 }

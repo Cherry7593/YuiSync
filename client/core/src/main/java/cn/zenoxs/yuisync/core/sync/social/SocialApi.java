@@ -28,6 +28,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
+import static cn.zenoxs.yuisync.core.sync.Protocol.bool;
+
 /**
  * 社交操作与推送（对齐 {@code server/README.md}「社交（阶段四 B）」）。维护一份在线好友 / 待处理邀请的本地视图，
  * 供 4C 界面直接读取；推送通过 {@link SocialListener} 分发。
@@ -38,6 +40,7 @@ public final class SocialApi implements SyncConnection.Listener {
     private final SyncConnection conn;
     private final List<SocialListener> listeners = new CopyOnWriteArrayList<>();
     private final Map<String, FriendView> friends = new LinkedHashMap<>();
+    private List<FriendView> sortedFriends;
     private final Map<String, InviteView> invites = new LinkedHashMap<>();
 
     public SocialApi(SyncConnection conn) {
@@ -55,22 +58,42 @@ public final class SocialApi implements SyncConnection.Listener {
 
     // ======================= 本地视图 =======================
 
-    /** 已知好友（在线优先，按名字排序）。 */
+    /** 邀请截止时间使用发出邀请的同步服时钟。 */
+    public long serverNowMs() {
+        return (long) conn.serverNowMs();
+    }
+
+    /** 已知好友（在线优先，按名字排序的只读快照）。 */
     public synchronized List<FriendView> friends() {
-        List<FriendView> out = new ArrayList<>(friends.values());
-        out.sort(Comparator.comparing((FriendView f) -> !f.online()).thenComparing(f -> f.username().toLowerCase()));
-        return out;
+        if (sortedFriends == null) {
+            sortedFriends = friends.values().stream()
+                    .sorted(Comparator.comparing((FriendView f) -> !f.online()).thenComparing(f -> f.username().toLowerCase()))
+                    .toList();
+        }
+        return sortedFriends;
     }
 
     /** 尚未过期的房间邀请。 */
     public synchronized List<InviteView> pendingInvites() {
-        long now = System.currentTimeMillis();
-        invites.values().removeIf(i -> i.expiresAtMs() > 0 && i.expiresAtMs() < now);
+        expireInvites();
         return List.copyOf(invites.values());
+    }
+
+    private void expireInvites() {
+        long now = serverNowMs();
+        invites.values().removeIf(i -> i.expiresAtMs() > 0 && i.expiresAtMs() <= now);
     }
 
     private synchronized void putFriend(FriendView f) {
         friends.put(f.uuid(), f);
+        sortedFriends = null;
+    }
+
+    private synchronized void forgetFriend(String uuid) {
+        if (uuid == null) return;
+        friends.remove(uuid);
+        sortedFriends = null;
+        invites.values().removeIf(i -> uuid.equals(i.fromUuid()));
     }
 
     // ======================= 请求 =======================
@@ -92,6 +115,7 @@ public final class SocialApi implements SyncConnection.Listener {
             FriendList fl = parseFriendList(d);
             synchronized (this) {
                 friends.clear();
+                sortedFriends = null;
                 fl.friends().forEach(f -> friends.put(f.uuid(), f));
             }
             return fl;
@@ -124,19 +148,16 @@ public final class SocialApi implements SyncConnection.Listener {
     }
 
     public CompletableFuture<Void> removeFriend(String userOrUuid) {
-        return call(Protocol.FRIEND_REMOVE, target(userOrUuid), r -> {
-            synchronized (this) {
-                friends.remove(Protocol.str(r, "uuid"));
-            }
-            return null;
-        });
+        return removeRelationship(Protocol.FRIEND_REMOVE, userOrUuid);
     }
 
     public CompletableFuture<Void> block(String userOrUuid) {
-        return call(Protocol.USER_BLOCK, target(userOrUuid), r -> {
-            synchronized (this) {
-                friends.remove(Protocol.str(r, "uuid"));
-            }
+        return removeRelationship(Protocol.USER_BLOCK, userOrUuid);
+    }
+
+    private CompletableFuture<Void> removeRelationship(String op, String userOrUuid) {
+        return call(op, target(userOrUuid), r -> {
+            forgetFriend(Protocol.str(r, "uuid"));
             return null;
         });
     }
@@ -156,7 +177,7 @@ public final class SocialApi implements SyncConnection.Listener {
     /** 邀请好友进入我当前所在的房间。 */
     public CompletableFuture<InviteResult> inviteToRoom(String userOrUuid) {
         return call(Protocol.ROOM_INVITE_SEND, target(userOrUuid), r -> new InviteResult(Protocol.str(r, "inviteId"),
-                Protocol.num(r, "expiresAtMs"), r.has("delivered") && r.get("delivered").getAsBoolean()));
+                Protocol.num(r, "expiresAtMs"), bool(r, "delivered")));
     }
 
     public CompletableFuture<Lobby> lobby() {
@@ -174,9 +195,9 @@ public final class SocialApi implements SyncConnection.Listener {
 
     @Override
     public void onConnected(JsonObject authOk, boolean reconnect) {
-        JsonArray online = authOk.has("friendsOnline") && authOk.get("friendsOnline").isJsonArray()
-                ? authOk.getAsJsonArray("friendsOnline") : new JsonArray();
+        JsonArray online = arr(authOk, "friendsOnline");
         synchronized (this) {
+            sortedFriends = null;
             friends.replaceAll((k, f) -> new FriendView(f.uuid(), f.username(), false, null, f.sinceMs()));
             for (JsonElement e : online) {
                 FriendView f = parseFriend(e.getAsJsonObject());
@@ -199,9 +220,7 @@ public final class SocialApi implements SyncConnection.Listener {
             }
             case Protocol.FRIEND_REMOVED -> {
                 String uuid = Protocol.str(d, "uuid");
-                synchronized (this) {
-                    friends.remove(uuid);
-                }
+                forgetFriend(uuid);
                 listeners.forEach(l -> l.onFriendRemoved(uuid));
             }
             case Protocol.FRIEND_PRESENCE_UPDATE -> {
@@ -211,13 +230,17 @@ public final class SocialApi implements SyncConnection.Listener {
                     FriendView old = friends.get(f.uuid());
                     merged = new FriendView(f.uuid(), f.username(), f.online(), f.roomSummary(),
                             old == null ? f.sinceMs() : old.sinceMs());
-                    friends.put(f.uuid(), merged);
+                    putFriend(merged);
                 }
                 listeners.forEach(l -> l.onFriendPresence(merged));
             }
             case Protocol.INVITE_RECEIVED -> {
                 InviteView i = parseInvite(d);
                 synchronized (this) {
+                    expireInvites();
+                    // 服务端同一发起人对同房间的邀请是续期，不是另一张入场券。
+                    invites.values().removeIf(old -> java.util.Objects.equals(old.fromUuid(), i.fromUuid())
+                            && java.util.Objects.equals(old.roomId(), i.roomId()));
                     invites.put(i.inviteId(), i);
                 }
                 listeners.forEach(l -> l.onInviteReceived(i));
@@ -236,10 +259,6 @@ public final class SocialApi implements SyncConnection.Listener {
 
     private static JsonArray arr(JsonObject o, String k) {
         return o != null && o.has(k) && o.get(k).isJsonArray() ? o.getAsJsonArray(k) : new JsonArray();
-    }
-
-    private static boolean bool(JsonObject o, String k) {
-        return o != null && o.has(k) && !o.get(k).isJsonNull() && o.get(k).getAsBoolean();
     }
 
     static RoomSummary parseRoom(JsonObject o) {

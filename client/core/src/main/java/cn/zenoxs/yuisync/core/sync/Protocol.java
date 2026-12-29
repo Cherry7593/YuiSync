@@ -124,18 +124,18 @@ public final class Protocol {
         if (e == null || e.isJsonNull()) return null;
         JsonObject o = e.getAsJsonObject();
         return new QueueItem(str(o, "itemId"), parseTrack(o.getAsJsonObject("track")), str(o, "addedByUuid"),
-                str(o, "addedByName"), num(o, "addedAtMs"), bool(o, "isIdle", false));
+                str(o, "addedByName"), num(o, "addedAtMs"), bool(o, "isIdle"));
     }
 
     public static PlaybackTimeline parseTimeline(JsonObject o) {
         return new PlaybackTimeline(num(o, "stateVersion"), PlaybackStatus.valueOf(str(o, "status")),
                 parseItem(o.get("currentItem")), num(o, "anchorServerTimeMs"), num(o, "anchorPositionMs"),
-                bool(o, "singleLoop", false));
+                bool(o, "singleLoop"));
     }
 
     public static RoomMember parseMember(JsonObject o) {
         return new RoomMember(str(o, "uuid"), str(o, "username"), o.has("isHost") && o.get("isHost").getAsBoolean(),
-                str(o, "playbackHealth"), str(o, "presence"), num(o, "joinedAtMs"), bool(o, "isAdmin", false));
+                str(o, "playbackHealth"), str(o, "presence"), num(o, "joinedAtMs"), bool(o, "isAdmin"));
     }
 
     public static List<QueueItem> parseQueue(JsonArray a) {
@@ -150,7 +150,7 @@ public final class Protocol {
         return new RoomSnapshot(str(o, "roomId"), str(o, "roomCode"), str(o, "name"), false, str(o, "hostUuid"),
                 members, parseQueue(o.getAsJsonArray("queue")), num(o, "queueVersion"),
                 parseTimeline(o.getAsJsonObject("timeline")), str(o, "visibility"), parsePermissions(o.get("permissions")),
-                bool(o, "isOfficial", false), (int) num(o, "maxQueuePerMember"), parseVoteSkip(o.get("voteSkip")));
+                bool(o, "isOfficial"), (int) num(o, "maxQueuePerMember"), parseVoteSkip(o.get("voteSkip")));
     }
 
     /** 缺失 / null / 非对象表示没有进行中的投票。 */
@@ -167,7 +167,7 @@ public final class Protocol {
 
     /** {@code PLAYBACK_VOTE_SKIP} 的 ACK。 */
     public static VoteSkipResult parseVoteSkipResult(JsonObject o) {
-        return new VoteSkipResult(bool(o, "voted", false), bool(o, "alreadyVoted", false), bool(o, "passed", false),
+        return new VoteSkipResult(bool(o, "voted"), bool(o, "alreadyVoted"), bool(o, "passed"),
                 (int) num(o, "count"), (int) num(o, "required"));
     }
 
@@ -184,6 +184,10 @@ public final class Protocol {
         RoomPermissions d = RoomPermissions.DEFAULT;
         return new RoomPermissions(bool(p, "membersCanAddQueue", d.membersCanAddQueue()),
                 bool(p, "membersCanControl", d.membersCanControl()));
+    }
+
+    public static boolean bool(JsonObject o, String k) {
+        return bool(o, k, false);
     }
 
     private static boolean bool(JsonObject o, String k, boolean fallback) {
