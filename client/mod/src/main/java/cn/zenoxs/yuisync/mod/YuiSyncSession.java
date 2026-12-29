@@ -6,8 +6,10 @@ import cn.zenoxs.yuisync.core.audio.JavaSoundOutput;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState;
 import cn.zenoxs.yuisync.core.config.YuiSyncConfig;
 import cn.zenoxs.yuisync.core.lyrics.LyricTimeline;
+import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.netease.CoverCache;
 import cn.zenoxs.yuisync.core.netease.CredentialStore;
+import cn.zenoxs.yuisync.core.netease.FavoritesStore;
 import cn.zenoxs.yuisync.core.netease.NeteaseApi;
 import cn.zenoxs.yuisync.core.netease.NeteaseClient;
 import cn.zenoxs.yuisync.core.netease.NeteaseMusicSource;
@@ -23,6 +25,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.nio.file.Path;
 import java.time.Duration;
+import java.util.UUID;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
@@ -57,6 +60,7 @@ public final class YuiSyncSession {
     private final NeteaseState ncm;
     private final UiTextures textures;
     private final LyricsCache lyrics;
+    private final FavoritesStore favorites;
     /** 当前 MC 服务器会话的 {@code yuisync:bridge} 状态（服务器推送地址临时生效，不落盘）。 */
     private final ServerBridgeState bridge;
     /** 最近一次发起的连接（一键进房在连接中时复用，避免重复重连）。 */
@@ -70,6 +74,7 @@ public final class YuiSyncSession {
     YuiSyncSession() {
         Path configDir = McBridge.configDir();
         this.config = YuiSyncConfig.load(configDir.resolve("yuisync.json"));
+        this.favorites = new FavoritesStore(configDir.resolve("yuisync-favorites"));
         Path dataDir = McBridge.gameDir().resolve("yuisync");
         this.neteaseHttp = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(10)).build();
@@ -149,6 +154,25 @@ public final class YuiSyncSession {
 
     public LyricsCache lyrics() {
         return lyrics;
+    }
+
+    // ---------------- 我的收藏（按当前游戏账号隔离，只在本机） ----------------
+
+    public UUID accountId() {
+        return McBridge.profileId();
+    }
+
+    public FavoritesStore.View favorites(UUID account) {
+        return favorites.view(account);
+    }
+
+    public CompletableFuture<Void> setFavorite(UUID account, TrackRef track, boolean favorite) {
+        return favorites.set(account, track, favorite);
+    }
+
+    /** 打开收藏页时调用：上次读取失败则重读。 */
+    public void retryFavorites() {
+        favorites.retryFailed(McBridge.profileId());
     }
 
     public ServerBridgeState bridge() {
@@ -382,6 +406,7 @@ public final class YuiSyncSession {
         closing = true;
         io.shutdownNow();
         config.saveQuietly();
+        favorites.close();
         ncm.cancelLogin();
         background.shutdownNow();
         imagePool.shutdownNow();

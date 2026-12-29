@@ -20,6 +20,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -54,6 +55,8 @@ public final class MockNeteaseServer implements AutoCloseable {
     public volatile boolean rejectAllGuestSearch = false;
     /** 私人 FM：接下来对游客（无 MUSIC_U）拒绝几次（返回 50000005），用于验证刷新游客令牌重试。 */
     public volatile int fmGuestRejects = 0;
+    /** 非 null 时，取流请求等它放行后才返回（模拟在途请求）。 */
+    public volatile CountDownLatch holdPlayerUrl;
     private final AtomicInteger fmSeq = new AtomicInteger();
 
     public MockNeteaseServer() throws IOException {
@@ -318,6 +321,14 @@ public final class MockNeteaseServer implements AutoCloseable {
                 }
             }
             case "/api/song/enhance/player/url/v1" -> {
+                CountDownLatch hold = holdPlayerUrl;
+                if (hold != null) {
+                    try {
+                        hold.await();
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                    }
+                }
                 long id = JsonParser.parseString(d.get("ids").getAsString()).getAsJsonArray().get(0).getAsLong();
                 JsonObject header = JsonParser.parseString(d.get("header").getAsString()).getAsJsonObject();
                 boolean isVip = vip(cookies) && header.has("MUSIC_U") && VIP_MUSIC_U.equals(header.get("MUSIC_U").getAsString());

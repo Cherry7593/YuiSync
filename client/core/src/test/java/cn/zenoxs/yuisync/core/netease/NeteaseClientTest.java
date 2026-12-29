@@ -26,7 +26,10 @@ import java.nio.file.Path;
 import java.nio.file.attribute.PosixFilePermissions;
 import java.util.List;
 import java.util.OptionalLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -285,6 +288,10 @@ class NeteaseClientTest {
             TrackRef free = client.songDetail(1001).orElseThrow().ref();
             engine.load(free, () -> 0, true);
             Await.until("免费曲目出声", 5000, () -> engine.state() == PlaybackState.PLAYING && engine.positionMs() > 200);
+            assertTrue(src.knownUnavailable(1002) && src.knownUnavailable(1004));
+            assertFalse(src.knownUnavailable(1001));
+            src.invalidate();
+            assertFalse(src.knownUnavailable(1002), "登录态变化后不再沿用旧的不可播结论");
 
             TrackRef flac = client.songDetail(1005).orElseThrow().ref();
             engine.load(flac, () -> 0, true);
@@ -295,6 +302,41 @@ class NeteaseClientTest {
             src.shutdown();
         }
         for (String l : logs) assertFalse(l.contains(mock.audio.url("steps-cbr128.mp3").toString()), "日志泄露了音频直链：" + l);
+    }
+
+    @Test
+    void inFlightResultsFromPreviousLoginAreDiscarded() throws Exception {
+        NeteaseMusicSource src = new NeteaseMusicSource(client, http, new AudioCache(tmp.resolve("audio"), AudioCache.DEFAULT_MAX_BYTES));
+        String path = "/api/song/enhance/player/url/v1";
+        try {
+            for (long id : new long[]{1002, 1001}) {
+                TrackRef track = client.songDetail(id).orElseThrow().ref();
+                int before = mock.requestsTo(path).size();
+                CountDownLatch hold = new CountDownLatch(1);
+                mock.holdPlayerUrl = hold;
+                CompletableFuture<Void> old = CompletableFuture.runAsync(() -> {
+                    try {
+                        src.open(track, 0).close();
+                    } catch (Exception e) {
+                        throw new CompletionException(e);
+                    }
+                });
+                Await.until("取流请求在途", 5000, () -> mock.requestsTo(path).size() == before + 1);
+                src.invalidate();
+                mock.holdPlayerUrl = null;
+                hold.countDown();
+                if (id == 1002) {
+                    assertTrue(assertThrows(CompletionException.class, old::join).getCause() instanceof TrackUnavailableException);
+                    assertFalse(src.knownUnavailable(1002), "旧登录态的不可播结论不能带到新登录态");
+                } else {
+                    old.join();
+                    src.open(track, 0).close();
+                    assertEquals(before + 2, mock.requestsTo(path).size(), "旧登录态的地址不能复用，必须重新解析");
+                }
+            }
+        } finally {
+            src.shutdown();
+        }
     }
 
     @Test

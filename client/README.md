@@ -32,7 +32,7 @@ Mod 内嵌（Jar-in-Jar）：`yuisync-core`、`fr.delthas:javamp3:1.0.1`（MIT�
 | `core/.../audio/` | `AudioEngine`（独立音频线程状态机）、`AudioOutput`（`JavaSoundOutput` / `MockAudioOutput`）、`AudioStreamDecoder` / `MusicSourceProvider`（阶段四接 Lavaplayer + 网易云）、`HttpWavSource`（边下边播 + Range Seek）、`AudioCache`（完整才原子提交的 LRU，默认 500MB）、`DriftController` |
 | `core/.../audio/mp3/` | MP3 帧读取器（ID3v2 / Xing·Info·VBRI / 重同步 / 帧序号）+ `Mp3StreamDecoder`：Seek 时自适应预滚重建 bit reservoir，与整段解码逐样本一致；CBR 走 Range，VBR 顺序跳帧 |
 | `core/.../audio/` 容器 | `HttpAudioSource` + `AudioContainer`（`WavContainer` / `Mp3Container`）共用边下边播、Range、卡死看门狗与「完整才提交」LRU 缓存 |
-| `core/.../netease/` | 社区 Web/EAPI 方案：`NeteaseCrypto`、`NeteaseApi`（可注入 HttpClient / baseUrl）、`NeteaseClient`（扫码 / 账号 / 搜索 / 详情 / 歌词 / 歌单 / 取流）、`QrLoginFlow` + `QrMatrix`、`CredentialStore`（`0600`）、`CoverCache`、`NeteaseMusicSource` |
+| `core/.../netease/` | 社区 Web/EAPI 方案：`NeteaseCrypto`、`NeteaseApi`（可注入 HttpClient / baseUrl）、`NeteaseClient`（扫码 / 账号 / 搜索 / 详情 / 歌词 / 歌单 / 取流）、`QrLoginFlow` + `QrMatrix`、`CredentialStore`（`0600`）、`FavoritesStore`（我的收藏）、`CoverCache`、`NeteaseMusicSource` |
 | `core/.../lyrics/` | `LrcParser`（多时间戳 / offset / 翻译合并）+ `LyricTimeline.lineAt` |
 | `core/.../config/` | `YuiSyncConfig`（`config/yuisync.json`，首次加载即原子落盘） |
 | `core/.../sync/social/` | `SocialApi`（好友 / 申请 / 拉黑 / 隐私 / 邀请 / 大厅）+ 推送 `SocialListener` |
@@ -68,6 +68,13 @@ Mod 内嵌（Jar-in-Jar）：`yuisync-core`、`fr.delthas:javamp3:1.0.1`（MIT�
   本地静音、房间进度照走、上报 `MEMBER_HEALTH_REPORT`，同一首只提示一次、不反复重试；切到可播歌曲自动恢复。
 - 只请求 MP3（`level=exhigh`, `encodeType=mp3`）；返回其他容器（如 FLAC）时明确报「暂不支持的音频格式」，状态 ERROR（「歌曲加载失败，等待下一首」）。
 - 发给同步服的 `TrackRef` 只含 ID 与展示元数据；歌名 / 歌手名中的链接被剔除，封面只保留 https 图片地址。
+
+## 我的收藏
+
+- 房间播放区「收藏 / 取消收藏」当前网易云歌曲，与点歌、控播权限无关，不向同步服发送任何内容；中栏「我的收藏」可查看、按房间权限点歌、取消。
+- 每个游戏账号一个文件：`config/yuisync-favorites/<玩家 UUID>.json`，按歌曲 ID 去重，只存 ID、歌名、歌手、时长与网易云封面图地址。
+- 读写在 `yuisync-favorites` 单线程按序执行，每次修改先重读再原子替换，成功后界面才变化；文件损坏或版本更高时提示并原样保留，修好后重新打开「我的收藏」即可恢复。
+- 本次运行中取流判定不可播的歌曲会提示「这首歌暂时无法播放」，条目保留，点歌仍按房间规则处理。
 
 ## 指令（4C 界面前的测试入口）
 
