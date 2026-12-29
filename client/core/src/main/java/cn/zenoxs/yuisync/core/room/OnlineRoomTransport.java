@@ -21,6 +21,7 @@ import java.util.Objects;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
 
 /**
  * 在线房间适配层：把 {@link SyncConnection} 的请求 / 广播映射为统一 {@link RoomSnapshot}。
@@ -66,7 +67,8 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
      * 切房纪元：发出建房 / 加入 / 离开请求时（而非收到响应时）递增。旧服逐首降级没有服务端房间校验，
      * 每首发送前核对纪元未变，保证不会有 QUEUE_ADD 排在切房请求之后被投进新房间。
      */
-    private final AtomicLong roomEpoch = new AtomicLong();
+    private volatile long roomEpoch;
+    private final Object roomRequests = new Object();
 
     public OnlineRoomTransport(SyncConnection conn) {
         this.conn = conn;
@@ -118,6 +120,14 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
 
     // ======================= 操作 =======================
 
+    /** 仅串行化入队，不持锁等待网络；与旧服单点的纪元检查、入队互斥。 */
+    private <T> CompletableFuture<T> changeRoom(String op, JsonObject d, Function<SyncConnection.Frame, T> apply) {
+        synchronized (roomRequests) {
+            roomEpoch++;
+            return conn.request(op, d, apply);
+        }
+    }
+
     @Override
     public CompletableFuture<RoomSnapshot> create(String name, String visibility, InitialState initial) {
         JsonObject d = new JsonObject();
@@ -136,31 +146,29 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
             init.add("queue", q);
             d.add("initial", init);
         }
-        roomEpoch.incrementAndGet();
-        return conn.request(Protocol.ROOM_CREATE, d, f -> applySnapshot(f.d()));
+        return changeRoom(Protocol.ROOM_CREATE, d, f -> applySnapshot(f.d()));
     }
 
     @Override
     public CompletableFuture<RoomSnapshot> join(String roomCode) {
-        JsonObject d = new JsonObject();
-        d.addProperty("roomCode", roomCode.trim().toUpperCase(java.util.Locale.ROOT));
-        roomEpoch.incrementAndGet();
-        return conn.request(Protocol.ROOM_JOIN, d, f -> applySnapshot(f.d()));
+        return join("roomCode", roomCode.trim().toUpperCase(java.util.Locale.ROOT));
     }
 
     @Override
     public CompletableFuture<RoomSnapshot> joinById(String roomId) {
+        return join("roomId", roomId);
+    }
+
+    private CompletableFuture<RoomSnapshot> join(String key, String value) {
         JsonObject d = new JsonObject();
-        d.addProperty("roomId", roomId);
-        roomEpoch.incrementAndGet();
-        return conn.request(Protocol.ROOM_JOIN, d, f -> applySnapshot(f.d()));
+        d.addProperty(key, value);
+        return changeRoom(Protocol.ROOM_JOIN, d, f -> applySnapshot(f.d()));
     }
 
     @Override
     public CompletableFuture<Void> leave() {
         CompletableFuture<Void> out = new CompletableFuture<>();
-        roomEpoch.incrementAndGet();
-        conn.request(Protocol.ROOM_LEAVE, new JsonObject(), f -> {
+        changeRoom(Protocol.ROOM_LEAVE, new JsonObject(), f -> {
             lastHealth = null;
             publish(null);
             return (Void) null;
@@ -195,6 +203,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
      */
     @Override
     public CompletableFuture<BatchAddResult> queueAddBatch(List<TrackRef> tracks, String expectedRoomId, boolean autoRefill) {
+        long epoch = roomEpoch;
         RoomSnapshot cur = current;
         if (cur == null) return CompletableFuture.failedFuture(new SyncException("NOT_IN_ROOM", Messages.NOT_IN_ONLINE_ROOM));
         if (expectedRoomId != null && !expectedRoomId.equals(cur.roomId())) {
@@ -203,7 +212,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         if (tracks == null || tracks.isEmpty()) {
             return CompletableFuture.failedFuture(new SyncException("INVALID_PAYLOAD", "没有要加入的歌曲"));
         }
-        return sendChunks(List.copyOf(tracks), 0, new BatchAddResult(0, 0), cur.roomId(), roomEpoch.get(), autoRefill);
+        return sendChunks(List.copyOf(tracks), 0, new BatchAddResult(0, 0), cur.roomId(), epoch, autoRefill);
     }
 
     private CompletableFuture<BatchAddResult> sendChunks(List<TrackRef> all, int from, BatchAddResult acc, String roomId,
@@ -250,11 +259,15 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
     private CompletableFuture<BatchAddResult> addOneByOne(List<TrackRef> all, int from, BatchAddResult acc, String roomId,
                                                           long epoch) {
         if (from >= all.size()) return CompletableFuture.completedFuture(acc);
-        RoomSnapshot cur = current;
-        if (roomEpoch.get() != epoch || cur == null || !roomId.equals(cur.roomId())) {
-            return stopped(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"), all, from, acc);
+        CompletableFuture<Void> add;
+        synchronized (roomRequests) {
+            RoomSnapshot cur = current;
+            if (roomEpoch != epoch || cur == null || !roomId.equals(cur.roomId())) {
+                return stopped(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"), all, from, acc);
+            }
+            add = queueAdd(all.get(from));
         }
-        return queueAdd(all.get(from)).handle((v, e) -> {
+        return add.handle((v, e) -> {
             if (e == null) return addOneByOne(all, from + 1, acc.plus(new BatchAddResult(1, 0)), roomId, epoch);
             return stopped(cause(e), all, from, acc);
         }).thenCompose(x -> x);
