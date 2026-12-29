@@ -9,7 +9,7 @@ import {
   type TrackRef,
 } from '../protocol.js';
 import type { Actor, Room } from '../room/room.js';
-import type { RoomHooks, RoomManager, SendFn } from '../room/room-manager.js';
+import type { RoomHooks, RoomManager } from '../room/room-manager.js';
 import type { RateLimiter } from '../util/rate-limiter.js';
 import type { InviteStore, RoomInvite } from './invites.js';
 import type { FriendRequestRow, PrivacySettings, SocialStore, UserRow } from './store.js';
@@ -73,7 +73,7 @@ export interface SocialServiceDeps {
   store: SocialStore;
   invites: InviteStore;
   rooms: RoomManager;
-  send: SendFn;
+  send: (uuid: string, op: string, d: unknown) => void;
   isOnline: (uuid: string) => boolean;
   friendRequestLimiter: RateLimiter;
   inviteLimiter: RateLimiter;
@@ -89,8 +89,8 @@ export interface SocialServiceDeps {
  * - FRIENDS 房间仅允许：房主本人、房主好友、持有效邀请者加入；房主拉黑的人任何房间都进不去。
  */
 export class SocialService implements RoomHooks {
-  /** `${owner}>${viewer}` → 上次推送的摘要 JSON，用于去重（同内容不重复推送）。 */
-  private readonly lastPushed = new Map<string, string>();
+  /** 按查看者隔离去重；断线或刷新隐私时只清理本人的缓存。 */
+  private readonly lastPushed = new Map<string, Map<string, string>>();
 
   constructor(private readonly deps: SocialServiceDeps) {}
 
@@ -265,7 +265,7 @@ export class SocialService implements RoomHooks {
 
   /** 用户上线：返回在线好友摘要（AUTH_OK.friendsOnline），并通知其在线好友。 */
   onUserOnline(uuid: string): FriendView[] {
-    this.forgetViewer(uuid);
+    this.lastPushed.delete(uuid);
     this.onPresenceAffected([uuid]);
     return this.deps.store
       .listFriends(uuid)
@@ -274,7 +274,7 @@ export class SocialService implements RoomHooks {
   }
 
   onUserOffline(uuid: string): void {
-    this.forgetViewer(uuid);
+    this.lastPushed.delete(uuid);
     this.onPresenceAffected([uuid]);
   }
 
@@ -301,21 +301,24 @@ export class SocialService implements RoomHooks {
 
   /** 向每个受影响用户的在线好友推送最新摘要（按查看者计算，内容未变则不推送）。 */
   onPresenceAffected(uuids: Iterable<string>): void {
-    const { store, isOnline, send } = this.deps;
+    const { store, isOnline } = this.deps;
     for (const ownerUuid of new Set(uuids)) {
       const owner = store.findUserByUuid(ownerUuid);
       if (!owner) continue;
       for (const viewer of store.listFriends(ownerUuid)) {
-        if (!isOnline(viewer.uuid)) continue;
-        const view = this.friendView(owner, viewer.uuid);
-        const payload = { uuid: view.uuid, username: view.username, online: view.online, roomSummary: view.roomSummary };
-        const key = `${ownerUuid}>${viewer.uuid}`;
-        const json = JSON.stringify(payload);
-        if (this.lastPushed.get(key) === json) continue;
-        this.lastPushed.set(key, json);
-        send(viewer.uuid, S2C.FRIEND_PRESENCE_UPDATE, payload);
+        if (isOnline(viewer.uuid)) this.pushPresence(owner, viewer.uuid);
       }
     }
+  }
+
+  private pushPresence(owner: UserRow, viewerUuid: string): void {
+    const payload = this.friendView(owner, viewerUuid);
+    const json = JSON.stringify(payload);
+    let cache = this.lastPushed.get(viewerUuid);
+    if (!cache) this.lastPushed.set(viewerUuid, cache = new Map());
+    if (cache.get(owner.uuid) === json) return;
+    cache.set(owner.uuid, json);
+    this.deps.send(viewerUuid, S2C.FRIEND_PRESENCE_UPDATE, payload);
   }
 
   // ======================= 内部 =======================
@@ -411,26 +414,18 @@ export class SocialService implements RoomHooks {
 
   private afterUnfriend(a: string, b: string): void {
     this.deps.invites.removeBetween(a, b);
-    this.lastPushed.delete(`${a}>${b}`);
-    this.lastPushed.delete(`${b}>${a}`);
+    this.lastPushed.get(a)?.delete(b);
+    this.lastPushed.get(b)?.delete(a);
   }
 
   /** 丢弃查看者的去重缓存并按当前状态把其全部在线好友的摘要重推一遍（拉黑 / 解黑后撤回或恢复）。 */
   private refreshViewer(viewerUuid: string): void {
-    this.forgetViewer(viewerUuid);
+    this.lastPushed.delete(viewerUuid);
     if (!this.deps.isOnline(viewerUuid)) return;
     for (const f of this.deps.store.listFriends(viewerUuid)) {
       if (!this.deps.isOnline(f.uuid)) continue;
-      const view = this.friendView(f, viewerUuid);
-      const payload = { uuid: view.uuid, username: view.username, online: view.online, roomSummary: view.roomSummary };
-      this.lastPushed.set(`${f.uuid}>${viewerUuid}`, JSON.stringify(payload));
-      this.deps.send(viewerUuid, S2C.FRIEND_PRESENCE_UPDATE, payload);
+      this.pushPresence(f, viewerUuid);
     }
-  }
-
-  private forgetViewer(viewerUuid: string): void {
-    const suffix = `>${viewerUuid}`;
-    for (const key of this.lastPushed.keys()) if (key.endsWith(suffix)) this.lastPushed.delete(key);
   }
 
   private requireIncoming(actor: Actor, d: unknown): FriendRequestRow {

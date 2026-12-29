@@ -581,7 +581,7 @@ describe('审查回归：跨视图隐私、拉黑撤回、错误码一致、钩�
         blockedWords: [],
         onHookError: (_err, hook) => errors.push(hook),
       },
-      (_uuid, op) => sent.push(op),
+      (op) => () => sent.push(op),
     );
     rm.setHooks({
       checkJoin: () => undefined,

@@ -112,7 +112,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       voteSkipWindowMs: config.voteSkipWindowMs,
       ...(channel ? { channel } : {}),
     },
-    gateway.sendTo,
+    gateway.prepareBroadcast,
   );
   const idle = channel ? new IdleService(db, config.channel, rooms, app.log, deps.playlistFetch, deps.idlePlaylist) : undefined;
   if (channel) {

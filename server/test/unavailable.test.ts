@@ -16,7 +16,7 @@ function setup(t: TestContext, official = false) {
       roomId: 'radio', roomCode: 'RADIO', name: 'Radio', maxMembers: 10, maxQueuePerMember: 0,
       adminUuids: [], idleRequesterName: 'Radio', idlePlaylist: new IdlePlaylist([track('A'), track('B')], false),
     },
-  }, (uuid, op) => {
+  }, (op) => (uuid) => {
     if (op === 'ROOM_TIMELINE_UPDATE') updates.push(uuid);
   });
   t.after(() => rm.close());

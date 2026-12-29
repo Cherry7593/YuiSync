@@ -68,7 +68,16 @@ export class WsGateway {
   /** 用户当前是否有已认证的活跃连接。 */
   isOnline = (uuid: string): boolean => this.byUser.has(uuid);
 
-  /** 供 RoomManager 投递 S2C 消息。 */
+  /** 每次房间广播独享一个帧；第一位在线收件人触发编码，绝不跨广播或社交视图复用。 */
+  prepareBroadcast = (op: string, d: unknown) => {
+    let frame: string | undefined;
+    return (uuid: string): void => {
+      const conn = this.byUser.get(uuid);
+      if (conn) this.sockets.send(conn, frame ??= encode(op, d));
+    };
+  };
+
+  /** 社交消息按查看者单独编码。 */
   sendTo = (uuid: string, op: string, d: unknown): void => {
     const conn = this.byUser.get(uuid);
     if (conn) this.sockets.send(conn, encode(op, d));

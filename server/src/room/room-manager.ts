@@ -18,9 +18,6 @@ import {
 import type { IdlePlaylist } from './idle-playlist.js';
 import { DEFAULT_PERMISSIONS, Room, type Actor, type MemberState, type VoteSkipRuntime } from './room.js';
 
-/** 向指定用户的当前在线连接投递一条 S2C 消息（离线则静默丢弃）。 */
-export type SendFn = (uuid: string, op: string, d: unknown) => void;
-
 export interface RoomManagerOptions {
   reconnectGraceMs: number;
   emptyRoomGraceMs: number;
@@ -129,7 +126,7 @@ export class RoomManager {
 
   constructor(
     private readonly opts: RoomManagerOptions,
-    private readonly send: SendFn,
+    private readonly prepareBroadcast: (op: string, d: unknown) => (uuid: string) => void,
   ) {
     this.now = opts.now ?? Date.now;
     this.voteSkipRatio = Math.min(1, Math.max(0.1, opts.voteSkipRatio ?? 0.5));
@@ -1024,10 +1021,11 @@ export class RoomManager {
   }
 
   private broadcast(room: Room, op: string, d: unknown, exceptUuid?: string): void {
+    const send = this.prepareBroadcast(op, d);
     for (const m of room.members.values()) {
       if (m.uuid === exceptUuid || m.presence !== 'ONLINE') continue;
       try {
-        this.send(m.uuid, op, d);
+        send(m.uuid);
       } catch (err) {
         // 单条连接投递失败不影响其余成员。
         this.opts.onHookError?.(err, `send:${op}`);

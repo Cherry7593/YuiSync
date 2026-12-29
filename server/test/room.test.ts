@@ -2,6 +2,28 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, describe, test } from 'node:test';
 import { sleep, startServer, TestClient, testTrack, type Frame, type Started } from './helpers.js';
 
+test('同房广播仅编码一次，下一次广播不复用旧内容', async (t) => {
+  const s = await startServer();
+  t.after(() => s.server.close());
+  const a = await TestClient.login(s.wsUrl, s.httpUrl, 'GroupA');
+  const b = await TestClient.login(s.wsUrl, s.httpUrl, 'GroupB');
+  const send = (title: string) => {
+    let reads = 0;
+    const deliver = s.server.gateway.prepareBroadcast('ROOM_QUEUE_UPDATE', {
+      get title() { reads++; return title; },
+    });
+    deliver(a.uuid);
+    deliver(b.uuid);
+    assert.equal(reads, 1);
+  };
+  send('first');
+  send('second');
+  for (const client of [a, b]) {
+    assert.equal((await client.next('ROOM_QUEUE_UPDATE')).d.title, 'first');
+    assert.equal((await client.next('ROOM_QUEUE_UPDATE')).d.title, 'second');
+  }
+});
+
 const timelineOf = (f: Frame) => f.d.timeline as {
   stateVersion: number;
   status: string;
