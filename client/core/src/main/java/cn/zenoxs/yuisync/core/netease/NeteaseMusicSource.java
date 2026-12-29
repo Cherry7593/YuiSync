@@ -83,7 +83,7 @@ public final class NeteaseMusicSource implements MusicSourceProvider {
 
     @Override
     public boolean supports(TrackRef track) {
-        return NeteaseTrack.SOURCE.equals(track.source()) && track.trackId().matches("\\d{1,20}");
+        return NeteaseTrack.SOURCE.equals(track.source()) && NeteaseTrack.digits(track.trackId(), 20);
     }
 
     @Override

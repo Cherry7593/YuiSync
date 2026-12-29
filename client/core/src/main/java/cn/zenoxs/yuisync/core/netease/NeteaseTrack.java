@@ -9,4 +9,14 @@ import cn.zenoxs.yuisync.core.model.TrackRef;
  */
 public record NeteaseTrack(long id, TrackRef ref, String album, boolean vipOnly) {
     public static final String SOURCE = "netease";
+
+    /** 收藏文件与网络曲目各自保留原来的位数限制，只接受 ASCII 十进制数字。 */
+    static boolean digits(String value, int maxLength) {
+        if (value.isEmpty() || value.length() > maxLength) return false;
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            if (c < '0' || c > '9') return false;
+        }
+        return true;
+    }
 }

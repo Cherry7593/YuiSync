@@ -97,7 +97,7 @@ class FavoritesStoreTest {
     @Test
     void onlyNeteaseSongsCanBeSaved() {
         FavoritesStore s = open();
-        for (TrackRef bad : List.of(new TrackRef("test", "1", "t", List.of(), 1000), song("abc"), song("0"),
+        for (TrackRef bad : List.of(new TrackRef("test", "1", "t", List.of(), 1000), song("abc"), song("0"), song("+1"), song("１"), song("00000000000000000001"),
                 song("9999999999999999999"))) {
             assertEquals(0, FavoritesStore.songId(bad));
             assertEquals(Messages.Favorites.SAVE_FAILED, failure(s.set(ALICE, bad, true)));

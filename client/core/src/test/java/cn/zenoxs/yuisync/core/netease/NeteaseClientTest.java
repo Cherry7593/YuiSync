@@ -11,6 +11,8 @@ import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.sync.Protocol;
 import cn.zenoxs.yuisync.core.testutil.Await;
 import cn.zenoxs.yuisync.core.testutil.MockNeteaseServer;
+import com.google.gson.JsonArray;
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -198,6 +200,27 @@ class NeteaseClientTest {
     }
 
     // ---------------------------------------------------------------- 搜索 / 详情 / 歌词 / 歌单
+
+    @Test
+    void artistLimitAppliesAfterSanitization() {
+        JsonObject song = new JsonObject();
+        song.addProperty("id", 1);
+        song.addProperty("duration", 1000);
+        song.addProperty("name", "歌\t WWW.example.invalid 曲");
+        JsonArray artists = new JsonArray();
+        for (int i = 0; i < 12; i++) {
+            JsonObject artist = new JsonObject();
+            artist.addProperty("name", i == 0 ? "https://example.invalid" : i + "a".repeat(110));
+            artists.add(artist);
+        }
+        song.add("artists", artists);
+        JsonArray songs = new JsonArray();
+        songs.add(song);
+        TrackRef ref = NeteaseClient.parseSongs(songs).getFirst().ref();
+        assertEquals("歌  曲", ref.title());
+        assertEquals(10, ref.artists().size());
+        assertEquals("10" + "a".repeat(98), ref.artists().getLast());
+    }
 
     @Test
     void searchProducesSafeTrackRefs() throws Exception {

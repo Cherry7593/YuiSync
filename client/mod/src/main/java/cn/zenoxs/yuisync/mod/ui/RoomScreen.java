@@ -374,7 +374,7 @@ public final class RoomScreen extends BaseScreen {
         UUID account = session.accountId();
         FavoritesStore.View fav = session.favorites(account);
         long id = FavoritesStore.songId(track);
-        boolean on = fav.contains(track);
+        boolean on = fav.ids().contains(id);
         // 读取失败时仍可点击：会重读文件，仍读不了则提示检查本地文件。
         boolean enabled = id > 0 && fav.state() != FavoritesStore.State.LOADING && !favoriteBusy.contains(account + "/" + id);
         button(g, r, on ? Messages.Favorites.REMOVE : Messages.Favorites.ADD, Btn.SECONDARY, enabled,

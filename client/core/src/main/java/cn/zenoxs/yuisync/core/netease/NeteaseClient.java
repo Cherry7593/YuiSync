@@ -34,6 +34,8 @@ import java.util.regex.Pattern;
 public final class NeteaseClient {
     /** 默认请求音质（MP3 320k，网易云主力格式）。 */
     public static final String DEFAULT_LEVEL = "exhigh";
+    private static final Pattern CONTROL = Pattern.compile("[\\u0000-\\u001f\\u007f]");
+    private static final Pattern LINK = Pattern.compile("(?i)[a-z][a-z0-9+.-]*://\\S*|www\\.\\S*");
     private static final Pattern IMAGE_URL = Pattern.compile("(?i)^https://[^\\s]+\\.(jpe?g|png|webp|gif)$");
 
     private final NeteaseApi api;
@@ -368,7 +370,10 @@ public final class NeteaseClient {
             JsonArray ar = s.has("ar") ? s.getAsJsonArray("ar") : s.has("artists") ? s.getAsJsonArray("artists") : new JsonArray();
             for (JsonElement a : ar) {
                 String n = str(a.getAsJsonObject(), "name");
-                if (n != null && !n.isBlank()) artists.add(n);
+                if (n == null || n.isBlank()) continue;
+                String artist = clean(n);
+                if (!artist.isEmpty()) artists.add(truncate(artist, 100));
+                if (artists.size() == 10) break;
             }
             JsonObject al = s.has("al") && s.get("al").isJsonObject() ? s.getAsJsonObject("al")
                     : s.has("album") && s.get("album").isJsonObject() ? s.getAsJsonObject("album") : null;
@@ -377,9 +382,7 @@ public final class NeteaseClient {
             int fee = s.has("fee") && !s.get("fee").isJsonNull() ? s.get("fee").getAsInt() : 0;
             String name = clean(str(s, "name"));
             if (name.isEmpty()) name = "未知歌曲";
-            List<String> cleanArtists = artists.stream().map(NeteaseClient::clean).filter(x -> !x.isEmpty()).limit(10).toList();
-            TrackRef ref = new TrackRef(NeteaseTrack.SOURCE, Long.toString(id), truncate(name, 200),
-                    cleanArtists.stream().map(x -> truncate(x, 100)).toList(), dt,
+            TrackRef ref = new TrackRef(NeteaseTrack.SOURCE, Long.toString(id), truncate(name, 200), artists, dt,
                     httpsImage(al == null ? null : str(al, "picUrl")));
             out.add(new NeteaseTrack(id, ref, al == null ? null : str(al, "name"), fee == 1 || fee == 4));
         }
@@ -389,8 +392,10 @@ public final class NeteaseClient {
     /** 展示文本去控制字符；同步服不接受含链接的歌名 / 歌手名，含链接的部分直接去除。 */
     static String clean(String s) {
         if (s == null) return "";
-        String t = s.replaceAll("[\\u0000-\\u001f\\u007f]", "").trim();
-        return t.replaceAll("(?i)[a-z][a-z0-9+.-]*://\\S*|www\\.\\S*", "").trim();
+        String t = CONTROL.matcher(s).replaceAll("").trim();
+        // 普通歌名不需要启动链接匹配，尤其是很长的连续字母串。
+        if (t.indexOf('.') < 0 && !t.contains("://")) return t;
+        return LINK.matcher(t).replaceAll("").trim();
     }
 
     private static String truncate(String s, int max) {
@@ -401,7 +406,7 @@ public final class NeteaseClient {
     static String httpsImage(String url) {
         if (url == null || url.isBlank()) return null;
         String u = url.startsWith("http://") ? "https://" + url.substring(7) : url;
-        return IMAGE_URL.matcher(u).matches() && u.length() <= 512 ? u : null;
+        return u.length() <= 512 && IMAGE_URL.matcher(u).matches() ? u : null;
     }
 
     private static void requireOk(JsonObject res) throws NeteaseException {
