@@ -35,6 +35,24 @@ class RadioCompatibilityTest {
     }
 
     @Test
+    void officialRoomIgnoresContradictoryMemberControlFlag() {
+        var s = Protocol.parseSnapshot(json("""
+                {"roomId":"r2","isOfficial":true,"maxQueuePerMember":2,
+                 "permissions":{"membersCanControl":true,"membersCanAddQueue":false},
+                 "members":[{"uuid":"guest"},{"uuid":"admin","isAdmin":true}],
+                 "timeline":{"status":"STOPPED"},"queue":[]}
+                """));
+        assertFalse(RoomView.canManage(s, "guest"));
+        assertFalse(RoomView.canControl(s, "guest"));
+        assertFalse(RoomView.canQueue(s, "guest"));
+        assertEquals(2, s.queueLimitFor("guest"));
+        assertTrue(RoomView.canManage(s, "admin"));
+        assertTrue(RoomView.canControl(s, "admin"));
+        assertTrue(RoomView.canQueue(s, "admin"));
+        assertEquals(0, s.queueLimitFor("admin"));
+    }
+
+    @Test
     void legacyLobbyAndPartialBatchKeepOldDisplay() {
         var summary = SocialApi.parseLobby(json("""
                 {"publicRooms":[{"roomId":"r1","visibility":"PUBLIC","joinable":true}]}

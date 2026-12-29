@@ -114,22 +114,22 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
         return m != null && m.isAdmin();
     }
 
-    /** 可直接控播（播放 / 暂停 / Seek / 切歌 / 删除任意待播）：官方频道按管理员、其余房间按房主判断，并读取成员控播开关。 */
-    public boolean canControl(String uuid) {
-        if (local) return true;
-        return (isOfficial ? isAdmin(uuid) : isHost(uuid)) || permissions.membersCanControl();
+    /** 管理角色：私人房间本人、普通房间房主、官方频道管理员。 */
+    public boolean canManage(String uuid) {
+        return local || (isOfficial ? isAdmin(uuid) : isHost(uuid));
     }
 
-    /** 可操作单曲循环与置顶：房主 / 官方频道管理员，不随成员控播开关放开。 */
+    /** 官方频道只认管理员；成员控播开关只适用于普通房间。 */
+    public boolean canControl(String uuid) {
+        return (!isOfficial && permissions.membersCanControl()) || canManage(uuid);
+    }
+
     public boolean canLoopAndPin(String uuid) {
-        if (local) return true;
-        return isOfficial ? isAdmin(uuid) : isHost(uuid);
+        return canManage(uuid);
     }
 
     public boolean canAddQueue(String uuid) {
-        if (local) return true;
-        if (isOfficial) return isAdmin(uuid) || permissions.membersCanAddQueue();
-        return isHost(uuid) || permissions.membersCanAddQueue();
+        return permissions.membersCanAddQueue() || canManage(uuid);
     }
 
     /** 可移除队列项：有控播权者，或点歌人本人（兜底歌单曲目只有控播者可删）。 */
@@ -141,9 +141,7 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
 
     /** 该成员实际受到的每人待播上限：私人房间、房主与官方频道管理员豁免，0 表示不限。 */
     public int queueLimitFor(String uuid) {
-        if (local) return 0;
-        if (isOfficial ? isAdmin(uuid) : isHost(uuid)) return 0;
-        return maxQueuePerMember;
+        return canManage(uuid) ? 0 : maxQueuePerMember;
     }
 
 }

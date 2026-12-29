@@ -36,13 +36,12 @@ public final class RoomView {
 
     /** 能改房间设置：普通在线房间的房主 / 官方频道管理员。 */
     public static boolean canManage(RoomSnapshot s, String selfUuid) {
-        if (s == null || s.local()) return false;
-        return isOfficial(s) ? isAdmin(s, selfUuid) : isHost(s, selfUuid);
+        return s != null && !s.local() && s.canManage(selfUuid);
     }
 
     /** 控播权限以快照为准（房主 / 成员可控播 / 官方频道管理员）；私人房间自己说了算。 */
     public static boolean canControl(RoomSnapshot s, String selfUuid) {
-        return s != null && (s.local() || s.canControl(selfUuid));
+        return s != null && s.canControl(selfUuid);
     }
 
     /** 单曲循环 / 置顶的无权限提示；自己可操作时 null。 */
@@ -65,8 +64,7 @@ public final class RoomView {
 
     /** 队列项可移除：有控播权者或点歌人本人撤回（与服务端 QUEUE_REMOVE 校验一致）。 */
     public static boolean canRemove(RoomSnapshot s, QueueItem item, String selfUuid) {
-        if (s == null || item == null) return false;
-        return s.local() || s.canRemoveQueueItem(selfUuid, item);
+        return s != null && s.canRemoveQueueItem(selfUuid, item);
     }
 
     public static boolean isIdle(QueueItem item) {
