@@ -105,9 +105,10 @@ export class SocketGroup<C extends Peer> {
   private beat(): void {
     for (const conn of this.clients) {
       if (!conn.alive) conn.ws.terminate();
-      else if (conn.ws.readyState === WebSocket.OPEN) {
+      else {
+        // CLOSING 也须在下一轮回收，不等对端完成关闭握手。
         conn.alive = false;
-        conn.ws.ping();
+        if (conn.ws.readyState === WebSocket.OPEN) conn.ws.ping();
       }
     }
   }
