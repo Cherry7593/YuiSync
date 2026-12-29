@@ -15,6 +15,12 @@ final class TrackText {
         return e != null && e.isJsonPrimitive() ? e.getAsString() : def;
     }
 
+    /** 协议标识符只接受 JSON 字符串，不能像展示文本一样把数字和布尔值转成字符串。 */
+    static String str(JsonObject o, String key) {
+        JsonElement e = o == null ? null : o.get(key);
+        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
+    }
+
     static JsonObject obj(JsonObject o, String key) {
         if (o == null) return null;
         JsonElement e = o.get(key);
