@@ -43,6 +43,8 @@ public final class RoomController implements AutoCloseable {
     private volatile RoomTransport active;
     /** ROOM_JOIN 已发送、尚未切换快照时，离开也必须排在同一连接的入房请求之后。 */
     private final AtomicReference<CompletableFuture<RoomSnapshot>> joining = new AtomicReference<>();
+    /** 私人房间发起入房后立即离开：本地已重置，只等同一连接撤销可能成功的入房。 */
+    private CompletableFuture<Void> withdrawing;
     private volatile boolean connected;
     private ScheduledFuture<?> fallbackTimer;
 
@@ -77,10 +79,11 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** @param notify 是否提示「已离开房间」（客户端关闭时不提示） */
-    public void detachOnline(boolean notify) {
+    public synchronized void detachOnline(boolean notify) {
         OnlineRoomTransport t = online;
         online = null;
         joining.set(null);
+        withdrawing = null;
         if (t == null) return;
         t.setSink(s -> {
         });
@@ -101,7 +104,7 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** 绑定在线适配层（连接同步服后调用一次）。 */
-    public void attachOnline(OnlineRoomTransport t) {
+    public synchronized void attachOnline(OnlineRoomTransport t) {
         this.online = t;
         t.setSink(s -> post(() -> onTransportSnapshot(t, s)));
         t.setEvents(new OnlineRoomTransport.Events() {
@@ -145,7 +148,7 @@ public final class RoomController implements AutoCloseable {
         if (from != active) {
             // 断线降级 / 切换同步服后，若服务端仍在宽限期内并成功 ROOM_RESUME，跟随回到该在线房间，
             // 避免出现「服务端在房、客户端却显示私人房间」的幽灵成员。
-            if (s != null && from == online && active == local && from instanceof OnlineRoomTransport t) switchToOnline(t);
+            if (s != null && from == online && active == local && from instanceof OnlineRoomTransport t) switchToOnline(t, s);
             return;
         }
         if (s == null) {
@@ -240,14 +243,13 @@ public final class RoomController implements AutoCloseable {
 
     // ======================= 操作 =======================
 
-    private CompletableFuture<RoomSnapshot> enterOnline(
+    private synchronized CompletableFuture<RoomSnapshot> enterOnline(
             Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> request) {
         OnlineRoomTransport t = online;
         if (t == null) return CompletableFuture.failedFuture(new SyncException("OFFLINE", "请先用 /yuisync connect 连接同步服"));
         CompletableFuture<RoomSnapshot> result = request.apply(t).thenApplyAsync(room -> {
             if (online != t) throw new SyncException("STALE_STATE", "同步服已变化");
-            // sink 已在响应完成前排入同一事件循环；仅在尚未切换时接管。
-            if (active != t) switchToOnline(t);
+            // 完整快照已由 sink 排在此回调之前，不能在此重放已撤销的入房。
             return room;
         }, loop);
         joining.set(result);
@@ -278,26 +280,40 @@ public final class RoomController implements AutoCloseable {
         return enterOnline(t -> t.joinById(roomId));
     }
 
-    private void switchToOnline(OnlineRoomTransport t) {
-        if (online != t) return; // 已切服：忽略旧连接迟到的入房回调。
+    private void switchToOnline(OnlineRoomTransport t, RoomSnapshot s) {
+        synchronized (this) {
+            if (online != t || withdrawing != null) return;
+            active = t;
+            local.reset();
+        }
         if (fallbackTimer != null) {
             fallbackTimer.cancel(false);
             fallbackTimer = null;
         }
-        active = t;
-        local.reset();
-        RoomSnapshot s = t.snapshot();
-        if (s != null) {
-            setSnapshot(s);
-            coordinator.apply(s);
-        }
+        setSnapshot(s);
+        coordinator.apply(s);
     }
 
-    public CompletableFuture<Void> leaveRoom() {
-        OnlineRoomTransport target = online;
-        RoomTransport t = target != null && joining.get() != null ? target : active;
+    public synchronized CompletableFuture<Void> leaveRoom() {
+        var target = online;
+        boolean pending = joining.getAndSet(null) != null;
+        if (active == local && pending && target != null) {
+            // 立即离开当前私人房间。即便入房失败、在线端仅回 NOT_IN_ROOM，也有且只有一次离房边界。
+            local.leave();
+            var sent = target.leave();
+            withdrawing = sent;
+            return sent.whenCompleteAsync((v, error) -> {
+                synchronized (this) {
+                    if (withdrawing != sent) return;
+                    withdrawing = null;
+                }
+                // 离房本身失败时，若服务端实际已接纳入房，重新跟随权威状态。
+                RoomSnapshot room = target.snapshot();
+                if (error != null && room != null) switchToOnline(target, room);
+            }, loop).copy();
+        }
         // sink 在 leave 完成前入队；这里只等待事件循环追上，不能再次清空其后已经点入的歌。
-        return t.leave().thenApplyAsync(v -> v, loop);
+        return active.leave().thenApplyAsync(v -> v, loop);
     }
 
     /** 房主修改在线房间设置（本地私人房间不支持）。null 项不改。 */

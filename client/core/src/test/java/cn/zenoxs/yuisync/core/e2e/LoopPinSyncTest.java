@@ -11,10 +11,12 @@ import cn.zenoxs.yuisync.core.model.RoomPermissions;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.room.RoomSnapshot;
 import cn.zenoxs.yuisync.core.sync.MojangJoinHook;
+import cn.zenoxs.yuisync.core.sync.Protocol;
 import cn.zenoxs.yuisync.core.sync.SyncException;
 import cn.zenoxs.yuisync.core.testutil.Await;
 import cn.zenoxs.yuisync.core.testutil.ServerProcess;
 import cn.zenoxs.yuisync.core.ui.RoomView;
+import com.google.gson.JsonObject;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.io.TempDir;
@@ -25,6 +27,7 @@ import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -167,6 +170,45 @@ class LoopPinSyncTest {
             assertTrue(snap(host).timeline().anchorPositionMs() >= 300, "不能退回起播锚点");
             assertTrue(snap(host).timeline().singleLoop());
             assertEquals("b", snap(host).queue().getFirst().track().trackId());
+        }
+    }
+
+    private record EntryAndLeave(CompletableFuture<RoomSnapshot> entry, CompletableFuture<Void> leave) {}
+
+    @Test
+    void pendingEntryAndImmediateLeaveClearTheOriginalLocalRoomExactlyOnce() throws Exception {
+        try (ServerProcess server = ServerProcess.start();
+             YuiSyncClient guest = client(server, "Leaving", MemoryPcmSource.playable())) {
+            var events = new CopyOnWriteArrayList<String>();
+            guest.rooms().addSnapshotListener(s -> events.add(s == null ? "left" :
+                    s.currentItem() == null ? "idle" : s.currentItem().track().trackId()));
+            for (int mode = 0; mode < 4; mode++) {
+                guest.addTracks(List.of(t("old", 60_000), t("queued", 60_000))).get(5, TimeUnit.SECONDS);
+                Await.until("私人队列已就绪", 3000, () -> snap(guest).queue().size() == 1 && events.contains("old"));
+                events.clear();
+                int action = mode;
+                // 在同步线程同一回调中入队，消除回环响应先于 leave 的调度偶然性。
+                var pair = guest.connection().request(Protocol.LOBBY_SNAPSHOT, new JsonObject(), ignored -> {
+                    var entry = switch (action) {
+                        case 0 -> guest.createRoom("无效", "PRIVATE");
+                        case 1 -> guest.joinRoom("MISSING");
+                        case 2 -> guest.joinRoomById("missing-id");
+                        default -> guest.createRoom("成功");
+                    };
+                    var leave = guest.leaveRoom();
+                    guest.addTrack(t("new", 60_000));
+                    return new EntryAndLeave(entry, leave);
+                }).get(5, TimeUnit.SECONDS);
+                if (mode == 3) pair.entry().get(5, TimeUnit.SECONDS);
+                else assertEquals(mode == 0 ? "INVALID_PAYLOAD" : "ROOM_NOT_FOUND", error(pair.entry()).code());
+                pair.leave().get(5, TimeUnit.SECONDS);
+                assertEquals(List.of("left", "idle", "new"), events);
+                assertTrue(snap(guest).local());
+                assertNull(guest.onlineTransport().snapshot());
+                assertEquals(snap(guest), guest.rooms().activeTransport().snapshot());
+                assertTrue(snap(guest).queue().isEmpty());
+                guest.leaveRoom().get(5, TimeUnit.SECONDS);
+            }
         }
     }
 
