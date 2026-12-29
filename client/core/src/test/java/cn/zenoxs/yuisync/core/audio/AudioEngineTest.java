@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -68,6 +69,7 @@ class AudioEngineTest {
     void bufferedLoadAndSeekBurstsKeepFinalTargetAndPause() throws Exception {
         var source = MemoryPcmSource.playable();
         engine = new AudioEngine(source, new MockAudioOutput());
+        var backlog = new AtomicInteger();
         TrackRef first = track(10_000);
         TrackRef last = new TrackRef("test", "last", "末曲", List.of(), 10_000);
         engine.setListener(new AudioEngine.Listener() {
@@ -81,10 +83,12 @@ class AudioEngineTest {
                     int target = i * 10;
                     engine.seek(() -> target);
                 }
+                backlog.set(engine.pendingCommandCount());
             }
         });
         engine.load(first, () -> 0, true);
         Await.until("末曲暂停", 2000, () -> engine.track() == last && engine.state() == PlaybackState.PAUSED);
+        assertEquals(3, backlog.get(), "只应积压末次 Load、Pause 和末次 Seek");
         assertEquals(5000, engine.positionMs(), 0.1);
         assertEquals(2, source.opens.get());
     }

@@ -123,6 +123,29 @@ class JavaSoundDevicesTest {
     }
 
     @Test
+    void seekCoalescingDoesNotCrossDeviceSwitch() throws Exception {
+        var devices = new FakeDevices();
+        try (var engine = new AudioEngine(MemoryPcmSource.playable(), new JavaSoundOutput(200, "", devices))) {
+            var queued = new java.util.concurrent.CompletableFuture<Integer>();
+            engine.setListener(new AudioEngine.Listener() {
+                @Override public void onStateChanged(PlaybackState state, TrackRef track) {
+                    if (state != PlaybackState.BUFFERING || queued.isDone()) return;
+                    engine.seek(() -> 1000);
+                    engine.audioDevice("BlackHole 2ch");
+                    engine.seek(() -> 2000);
+                    engine.seek(() -> 3000);
+                    queued.complete(engine.pendingCommandCount());
+                }
+            });
+            engine.load(new TrackRef("test", "mem", "test", List.of(), 10_000), () -> 0, false);
+            assertEquals(3, queued.get(2, TimeUnit.SECONDS), "应保留 Seek、Device、Seek");
+            assertEquals("BlackHole 2ch", engine.audioDevice(null).get(2, TimeUnit.SECONDS).configured());
+            Await.until("定位完成", 2000, () -> engine.state() == PlaybackState.PAUSED
+                    && Math.abs(engine.positionMs() - 3000) < 0.1);
+        }
+    }
+
+    @Test
     void closingFromAudioThreadRejectsLaterQueriesWithoutWaitingForItself() throws Exception {
         AudioEngine engine = new AudioEngine(MemoryPcmSource.playable(),
                 new JavaSoundOutput(200, "", new FakeDevices()));

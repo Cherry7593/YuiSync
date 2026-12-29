@@ -136,6 +136,11 @@ public final class AudioEngine implements AutoCloseable {
         this.listener = l;
     }
 
+    /** 待处理指令数（包内诊断，不含正在执行的指令）。 */
+    int pendingCommandCount() {
+        return commands.size();
+    }
+
     private boolean post(Cmd command) {
         synchronized (commands) {
             if (closed) return false;
