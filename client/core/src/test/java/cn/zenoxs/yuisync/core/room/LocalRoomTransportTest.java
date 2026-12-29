@@ -1,12 +1,18 @@
 package cn.zenoxs.yuisync.core.room;
 
+import cn.zenoxs.yuisync.core.audio.AudioEngine;
+import cn.zenoxs.yuisync.core.audio.MemoryPcmSource;
+import cn.zenoxs.yuisync.core.audio.MockAudioOutput;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -63,6 +69,30 @@ class LocalRoomTransportTest {
         assertEquals("tone-b", last.get().currentItem().track().trackId());
         room.skip().join();
         assertEquals(PlaybackStatus.STOPPED, last.get().timeline().status());
+    }
+
+    @Test
+    void leaveThenImmediateAddResetsOnceAndKeepsTheNewTrack() throws Exception {
+        var source = MemoryPcmSource.playable();
+        try (var engine = new AudioEngine(source, new MockAudioOutput());
+             var rooms = new RoomController(() -> now[0], engine, source, "Alice", 3000, text -> {})) {
+            var events = new CopyOnWriteArrayList<String>();
+            var added = new CompletableFuture<Void>();
+            rooms.addSnapshotListener(s -> {
+                String event = s == null ? "left" : s.currentItem() == null ? "idle" : s.currentItem().track().trackId();
+                events.add(event);
+                // 两个操作在同一轮事件内连续提交，不依赖线程调度速度。
+                if (event.equals("old")) {
+                    rooms.leaveRoom();
+                    rooms.queueAdd(t("new", 10_000));
+                }
+                if (event.equals("new")) added.complete(null);
+            });
+            rooms.queueAdd(t("old", 10_000)).join();
+            added.get(2, TimeUnit.SECONDS);
+            assertEquals(List.of("old", "left", "idle", "new"), events);
+            assertEquals(rooms.snapshot(), rooms.activeTransport().snapshot());
+        }
     }
 
     @Test

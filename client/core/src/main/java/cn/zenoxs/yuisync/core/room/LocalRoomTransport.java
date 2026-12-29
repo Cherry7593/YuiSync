@@ -191,7 +191,9 @@ public final class LocalRoomTransport implements RoomTransport {
     @Override
     public synchronized CompletableFuture<Void> leave() {
         reset();
-        publish();
+        // roomId 始终是 local，先用离房信号使旧的私人漫游绑定失效。
+        sink.accept(null);
+        sink.accept(snapshot);
         return done(null);
     }
 

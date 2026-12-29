@@ -148,15 +148,17 @@ public final class RoomController implements AutoCloseable {
             if (s != null && from == online && active == local && from instanceof OnlineRoomTransport t) switchToOnline(t);
             return;
         }
-        RoomSnapshot effective = s != null ? s : (from == local ? local.snapshot() : null);
-        if (effective == null) {
-            // 主动离开在线房间：回到闲置私人房间。
-            active = local;
-            local.reset();
-            effective = local.snapshot();
+        if (s == null) {
+            if (from != local) {
+                local.reset();
+                active = local;
+            }
+            for (Consumer<RoomSnapshot> l : snapshotListeners) guard(() -> l.accept(null));
+            if (from == local) return; // 私人房间已经重置，紧随其后的空闲快照按原顺序处理。
+            s = local.snapshot();
         }
-        setSnapshot(effective);
-        coordinator.apply(effective);
+        setSnapshot(s);
+        coordinator.apply(s);
     }
 
     private void onConnectionChanged(OnlineRoomTransport t, boolean isConnected) {
@@ -294,16 +296,8 @@ public final class RoomController implements AutoCloseable {
     public CompletableFuture<Void> leaveRoom() {
         OnlineRoomTransport target = online;
         RoomTransport t = target != null && joining.get() != null ? target : active;
-        return t.leave().thenRunAsync(() -> {
-            if (t != local && online != t) return; // 切服后旧连接的离房回调不能清空新房。
-            active = local;
-            local.reset();
-            // 主动离开：先通知监听方「已离开」（私人房间离开前后 roomId 都是 local，靠这个信号失效绑定）。
-            for (Consumer<RoomSnapshot> l : snapshotListeners) guard(() -> l.accept(null));
-            RoomSnapshot s = local.snapshot();
-            setSnapshot(s);
-            coordinator.apply(s);
-        }, loop);
+        // sink 在 leave 完成前入队；这里只等待事件循环追上，不能再次清空其后已经点入的歌。
+        return t.leave().thenApplyAsync(v -> v, loop);
     }
 
     /** 房主修改在线房间设置（本地私人房间不支持）。null 项不改。 */
