@@ -20,12 +20,17 @@ export class ChallengeStore {
   ) {}
 
   issue(username: string): Challenge {
-    this.sweep();
+    const t = this.now();
+    // TTL 固定，按插入顺序仅清理过期前缀。时钟回拨时仍由 consume 逐个核对有效期。
+    for (const [id, c] of this.challenges) {
+      if (c.expiresAtMs > t) break;
+      this.challenges.delete(id);
+    }
     const challenge: Challenge = {
       challengeId: `ch_${randomBytes(16).toString('hex')}`,
       serverId: randomBytes(20).toString('hex'),
       username,
-      expiresAtMs: this.now() + this.ttlMs,
+      expiresAtMs: t + this.ttlMs,
     };
     this.challenges.set(challenge.challengeId, challenge);
     return challenge;
@@ -42,12 +47,5 @@ export class ChallengeStore {
 
   get size(): number {
     return this.challenges.size;
-  }
-
-  private sweep(): void {
-    const t = this.now();
-    for (const [id, c] of this.challenges) {
-      if (c.expiresAtMs <= t) this.challenges.delete(id);
-    }
   }
 }

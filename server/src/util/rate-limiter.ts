@@ -4,10 +4,11 @@
 export class RateLimiter {
   private readonly buckets = new Map<string, { tokens: number; updatedAt: number }>();
   private readonly refillPerMs: number;
+  private nextPrune = 0;
 
   constructor(
     private readonly capacity: number,
-    windowMs: number,
+    private readonly windowMs = 60_000,
     private readonly now: () => number = Date.now,
   ) {
     this.refillPerMs = capacity / windowMs;
@@ -16,6 +17,11 @@ export class RateLimiter {
   /** 尝试消耗一个令牌；返回 false 表示被限流。 */
   tryConsume(key: string): boolean {
     const t = this.now();
+    // 每个窗口最多扫描一次；不能因 key 过多就逐请求遍历，或驱逐尚未回满的桶。
+    if (t >= this.nextPrune) {
+      this.prune(t);
+      this.nextPrune = t + this.windowMs;
+    }
     let bucket = this.buckets.get(key);
     if (!bucket) {
       bucket = { tokens: this.capacity, updatedAt: t };
@@ -26,7 +32,6 @@ export class RateLimiter {
     }
     if (bucket.tokens < 1) return false;
     bucket.tokens -= 1;
-    if (this.buckets.size > 10_000) this.prune(t);
     return true;
   }
 

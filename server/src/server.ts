@@ -82,8 +82,8 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     sessions,
     authTimeoutMs: config.authTimeoutMs,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
-    roomCreateLimiter: new RateLimiter(config.rateLimit.roomCreatePerMinute, 60_000),
-    queueAddLimiter: new RateLimiter(config.rateLimit.queueAddPerMinute, 60_000),
+    roomCreateLimiter: new RateLimiter(config.rateLimit.roomCreatePerMinute),
+    queueAddLimiter: new RateLimiter(config.rateLimit.queueAddPerMinute),
     onInternalError: (err, op) => app.log.error({ err, op }, 'WS 操作内部错误'),
   });
   let channel: OfficialChannelOptions | undefined;
@@ -127,8 +127,8 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     rooms,
     send: gateway.sendTo,
     isOnline: gateway.isOnline,
-    friendRequestLimiter: new RateLimiter(config.rateLimit.friendRequestPerMinute, 60_000),
-    inviteLimiter: new RateLimiter(config.rateLimit.inviteSendPerMinute, 60_000),
+    friendRequestLimiter: new RateLimiter(config.rateLimit.friendRequestPerMinute),
+    inviteLimiter: new RateLimiter(config.rateLimit.inviteSendPerMinute),
   });
   rooms.setHooks(social);
   gateway.bindRooms(rooms);
@@ -165,7 +165,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     challenges,
     sessions,
     verifier,
-    limiter: new RateLimiter(config.rateLimit.authPerMinute, 60_000),
+    limiter: new RateLimiter(config.rateLimit.authPerMinute),
   });
 
   app.get('/api/v1/rooms/public', async () => ({ rooms: rooms.listPublic() }));

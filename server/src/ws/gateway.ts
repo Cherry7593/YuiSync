@@ -249,16 +249,12 @@ export class WsGateway {
       case C2S.ROOM_UPDATE_SETTINGS:
         return ack(rooms.updateSettings(user, d));
       case C2S.QUEUE_ADD:
-        if (!this.opts.queueAddLimiter.tryConsume(user.uuid)) {
-          throw new ProtocolError('RATE_LIMITED', '点歌过于频繁');
-        }
-        return ack(rooms.queueAdd(user, d));
       case C2S.QUEUE_ADD_BATCH:
-        // 整批只消耗一次点歌配额；批次上限由 maxQueueLength 约束。
+        // 单首与整批共享配额，每次操作消耗一次。
         if (!this.opts.queueAddLimiter.tryConsume(user.uuid)) {
           throw new ProtocolError('RATE_LIMITED', '点歌过于频繁');
         }
-        return ack(rooms.queueAddBatch(user, d));
+        return ack(env.op === C2S.QUEUE_ADD ? rooms.queueAdd(user, d) : rooms.queueAddBatch(user, d));
       case C2S.QUEUE_REMOVE:
         return ack(rooms.queueRemove(user, d));
       case C2S.QUEUE_PIN:
