@@ -105,6 +105,26 @@ class YuiSyncConfigTest {
     }
 
     @Test
+    void sliderBoundsAndNonFiniteValuesSurviveReload() throws Exception {
+        Path file = tmp.resolve("settings.json");
+        YuiSyncConfig config = YuiSyncConfig.load(file);
+        config.setAudioDevice("  Desk  ");
+        config.setVolume(-1);
+        config.setCacheLimitMb(Integer.MAX_VALUE);
+        config.setDuckRatio(Double.NaN);
+        config.setHudScale(Double.POSITIVE_INFINITY);
+        config.setHudOpacity(Double.NEGATIVE_INFINITY);
+        config.save();
+        YuiSyncConfig loaded = YuiSyncConfig.load(file);
+        assertEquals("Desk", loaded.audioDevice());
+        assertEquals(0, loaded.volume());
+        assertEquals(YuiSyncConfig.CACHE_MAX_MB, loaded.cacheLimitMb());
+        assertEquals(0.3, loaded.duckRatio());
+        assertEquals(1.0, loaded.hudScale());
+        assertEquals(0.85, loaded.hudOpacity());
+    }
+
+    @Test
     void corruptFileIsBackedUpAndReplacedByDefaults() throws Exception {
         Path f = tmp.resolve("yuisync.json");
         Files.writeString(f, "{ 这不是 json");

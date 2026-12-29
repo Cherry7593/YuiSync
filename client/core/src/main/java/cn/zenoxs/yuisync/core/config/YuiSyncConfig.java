@@ -36,7 +36,7 @@ public final class YuiSyncConfig {
     public static final int CACHE_MAX_MB = 16_384;
 
     /** 磁盘上的 JSON 结构（字段名即配置键）。 */
-    static final class Data {
+    private static final class Data {
         String serverUrl = DEFAULT_SERVER_URL;
         String audioDevice = "";
         boolean autoJoinOfficial;
@@ -53,11 +53,21 @@ public final class YuiSyncConfig {
 
     private final Path file;
     private final Object writeLock = new Object();
-    private Data data;
+    private final Data data;
 
     private YuiSyncConfig(Path file, Data data) {
         this.file = file;
         this.data = data;
+        // 文件和设置页共用逐字段规范化；拖动滑块不再反复解析无关的字符串和枚举。
+        setServerUrl(data.serverUrl);
+        setAudioDevice(data.audioDevice);
+        setVolume(data.volume);
+        setDuckRatio(data.duckRatio);
+        setCacheLimitMb(data.cacheLimitMb);
+        setHudScale(data.hudScale);
+        setHudOpacity(data.hudOpacity);
+        data.theme = enumName(Theme.class, data.theme, Theme.DARK);
+        data.hudAnchor = enumName(HudAnchor.class, data.hudAnchor, HudAnchor.TOP_RIGHT);
     }
 
     /** 加载配置；文件不存在、损坏或含越界值时写回规范化后的完整配置。 */
@@ -75,11 +85,11 @@ public final class YuiSyncConfig {
             }
         }
         if (d == null) d = new Data();
-        normalize(d);
         YuiSyncConfig cfg = new YuiSyncConfig(file, d);
-        if (original == null || !original.equals(GSON.toJson(d))) {
+        String normalized = GSON.toJson(d);
+        if (!normalized.equals(original)) {
             try {
-                cfg.save();
+                cfg.write(normalized);
             } catch (IOException e) {
                 LOG.warning("写入配置失败：" + e.getMessage());
             }
@@ -95,29 +105,8 @@ public final class YuiSyncConfig {
         }
     }
 
-    static void normalize(Data d) {
-        if (d.serverUrl == null) d.serverUrl = "";
-        d.serverUrl = d.serverUrl.trim();
-        d.audioDevice = d.audioDevice == null ? "" : d.audioDevice.strip();
-        d.volume = clamp(d.volume, 0, 100);
-        d.duckRatio = clamp(finite(d.duckRatio, 0.3), 0.0, 1.0);
-        d.cacheLimitMb = clamp(d.cacheLimitMb, CACHE_MIN_MB, CACHE_MAX_MB);
-        d.theme = enumName(Theme.class, d.theme, Theme.DARK);
-        d.hudAnchor = enumName(HudAnchor.class, d.hudAnchor, HudAnchor.TOP_RIGHT);
-        d.hudScale = clamp(finite(d.hudScale, 1.0), HUD_SCALE_MIN, HUD_SCALE_MAX);
-        d.hudOpacity = clamp(finite(d.hudOpacity, 0.85), HUD_OPACITY_MIN, 1.0);
-    }
-
     private static double finite(double v, double fallback) {
         return Double.isFinite(v) ? v : fallback;
-    }
-
-    private static int clamp(int v, int lo, int hi) {
-        return Math.max(lo, Math.min(hi, v));
-    }
-
-    private static double clamp(double v, double lo, double hi) {
-        return Math.max(lo, Math.min(hi, v));
     }
 
     private static <E extends Enum<E>> String enumName(Class<E> type, String v, E fallback) {
@@ -166,10 +155,6 @@ public final class YuiSyncConfig {
         } catch (IOException e) {
             LOG.warning("写入配置失败：" + e.getMessage());
         }
-    }
-
-    public Path file() {
-        return file;
     }
 
     // ---------------- 读取 ----------------
@@ -229,13 +214,11 @@ public final class YuiSyncConfig {
     // ---------------- 修改（自动收敛，需调用 save） ----------------
 
     public synchronized void setServerUrl(String v) {
-        data.serverUrl = v;
-        normalize(data);
+        data.serverUrl = v == null ? "" : v.trim();
     }
 
     public synchronized void setAudioDevice(String v) {
-        data.audioDevice = v;
-        normalize(data);
+        data.audioDevice = v == null ? "" : v.strip();
     }
 
     public synchronized void setAutoJoinOfficial(boolean v) {
@@ -243,8 +226,7 @@ public final class YuiSyncConfig {
     }
 
     public synchronized void setVolume(int v) {
-        data.volume = v;
-        normalize(data);
+        data.volume = Math.clamp(v, 0, 100);
     }
 
     public synchronized void setDuckOnUnfocus(boolean v) {
@@ -252,13 +234,11 @@ public final class YuiSyncConfig {
     }
 
     public synchronized void setDuckRatio(double v) {
-        data.duckRatio = v;
-        normalize(data);
+        data.duckRatio = Math.clamp(finite(v, 0.3), 0.0, 1.0);
     }
 
     public synchronized void setCacheLimitMb(int v) {
-        data.cacheLimitMb = v;
-        normalize(data);
+        data.cacheLimitMb = Math.clamp(v, CACHE_MIN_MB, CACHE_MAX_MB);
     }
 
     public synchronized void setTheme(Theme t) {
@@ -274,13 +254,11 @@ public final class YuiSyncConfig {
     }
 
     public synchronized void setHudScale(double v) {
-        data.hudScale = v;
-        normalize(data);
+        data.hudScale = Math.clamp(finite(v, 1.0), HUD_SCALE_MIN, HUD_SCALE_MAX);
     }
 
     public synchronized void setHudOpacity(double v) {
-        data.hudOpacity = v;
-        normalize(data);
+        data.hudOpacity = Math.clamp(finite(v, 0.85), HUD_OPACITY_MIN, 1.0);
     }
 
     /** 失焦时应使用的音量倍率（未开启失焦降音时恒为 1）。 */
