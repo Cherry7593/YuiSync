@@ -327,9 +327,9 @@ export class Room {
     };
   }
 
-  voteSkipView(): VoteSkipState | null {
+  voteSkipView(nowMs?: number): VoteSkipState | null {
     const v = this.voteSkip;
-    if (!v) return null;
+    if (!v || (nowMs !== undefined && v.expiresAtMs <= nowMs)) return null;
     return { itemId: v.itemId, voters: [...v.voters], required: v.required, expiresAtMs: v.expiresAtMs };
   }
 
@@ -348,7 +348,7 @@ export class Room {
       serverTimeMs: nowMs,
       isOfficial: this.isOfficial,
       maxQueuePerMember: this.maxQueuePerMember,
-      voteSkip: this.voteSkipView(),
+      voteSkip: this.voteSkipView(nowMs),
     };
   }
 }

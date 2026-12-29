@@ -567,12 +567,7 @@ export class RoomManager {
       throw new ProtocolError('STALE_STATE', '当前曲目已变化');
     }
 
-    let vote = room.voteSkip;
-    if (vote && vote.itemId !== current.itemId) {
-      // 防御：切歌路径应已清理，这里兼底。
-      this.clearVote(room, false);
-      vote = null;
-    }
+    let vote = this.activeVote(room);
     if (vote?.voters.has(actor.uuid)) {
       return this.result(room, {
         voted: true,
@@ -836,8 +831,7 @@ export class RoomManager {
     if (room.emptyTimer) clearTimeout(room.emptyTimer);
     room.advanceTimer = undefined;
     room.emptyTimer = undefined;
-    if (room.voteSkip?.timer) clearTimeout(room.voteSkip.timer);
-    room.voteSkip = null;
+    this.clearVote(room, false);
     for (const m of room.members.values()) {
       if (m.graceTimer) clearTimeout(m.graceTimer);
       m.graceTimer = undefined;
@@ -846,7 +840,7 @@ export class RoomManager {
 
   private onTimelineChanged(room: Room): void {
     // 任何切歌 / 停播都让针对旧曲目的投票作废。
-    if (room.voteSkip && room.voteSkip.itemId !== room.timeline.currentItem?.itemId) this.clearVote(room, true);
+    this.activeVote(room);
     this.broadcast(room, S2C.ROOM_TIMELINE_UPDATE, { roomId: room.roomId, timeline: { ...room.timeline } });
     this.scheduleAdvance(room);
     // 只在切歌（当前曲目变化）时通知好友，暂停 / Seek 不推送。
@@ -963,6 +957,16 @@ export class RoomManager {
     return Math.max(1, Math.ceil(online * this.voteSkipRatio - 1e-9));
   }
 
+  /** 事件循环拥塞时过期回调可能晚于投票、离房或重连。以截止时间而非回调顺序为准。 */
+  private activeVote(room: Room): VoteSkipRuntime | null {
+    const vote = room.voteSkip;
+    if (vote && (vote.itemId !== room.timeline.currentItem?.itemId || vote.expiresAtMs <= this.now())) {
+      this.clearVote(room, true);
+      return null;
+    }
+    return vote;
+  }
+
   private broadcastVote(room: Room): void {
     this.broadcast(room, S2C.ROOM_VOTE_SKIP_UPDATE, { roomId: room.roomId, voteSkip: room.voteSkipView() });
   }
@@ -977,7 +981,7 @@ export class RoomManager {
 
   /** 成员变化后重算投票：移除不再在线的投票人，按新在线人数重算阈值，必要时自动通过。 */
   private recheckVote(room: Room): void {
-    const vote = room.voteSkip;
+    const vote = this.activeVote(room);
     if (!vote) return;
     let changed = false;
     for (const uuid of vote.voters) {
