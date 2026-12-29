@@ -1,4 +1,4 @@
-import type { PlaybackStatus, RoomVisibility, TrackRef } from '../protocol.js';
+import { trackView, type PlaybackStatus, type RoomVisibility, type PublicTrack } from '../protocol.js';
 import type { RoomManager } from '../room/room-manager.js';
 import type { Room } from '../room/room.js';
 
@@ -6,15 +6,6 @@ import type { Room } from '../room/room.js';
  * MC 服务端插件桥接视图：只含房间 / 曲目的公开展示元数据。
  * 绝不包含网易云 Cookie、音频直链或封面以外的任何 URL（精简 TrackRef 连封面也不带）。
  */
-
-/** 精简 TrackRef：插件播报 / PlaceholderAPI 只需要这些字段。 */
-export interface BridgeTrackView {
-  source: TrackRef['source'];
-  trackId: string;
-  title: string;
-  artists: string[];
-  durationMs: number;
-}
 
 /** 官方频道视图；未启用时仍字段齐全（`enabled: false`，标识类字段为 null）。 */
 export interface BridgeChannelView {
@@ -24,7 +15,7 @@ export interface BridgeChannelView {
   name: string | null;
   memberCount: number;
   status: PlaybackStatus;
-  currentTrack: BridgeTrackView | null;
+  currentTrack: PublicTrack | null;
   /** 当前曲目来自兜底歌单。 */
   isIdle: boolean;
   /** 待播条数（不含当前曲目）。 */
@@ -48,7 +39,7 @@ export interface PlayerListeningView {
   visibility: RoomVisibility;
   isOfficial: boolean;
   status: PlaybackStatus;
-  currentTrack: BridgeTrackView | null;
+  currentTrack: PublicTrack | null;
 }
 
 export interface BridgeStatus {
@@ -65,18 +56,7 @@ export interface BridgeRoomView {
   memberCount: number;
   maxMembers: number;
   status: PlaybackStatus;
-  currentTrack: BridgeTrackView | null;
-}
-
-export function trackView(track: TrackRef | null | undefined): BridgeTrackView | null {
-  if (!track) return null;
-  return {
-    source: track.source,
-    trackId: track.trackId,
-    title: track.title,
-    artists: [...track.artists],
-    durationMs: track.durationMs,
-  };
+  currentTrack: PublicTrack | null;
 }
 
 export function channelView(rooms: RoomManager): BridgeChannelView {

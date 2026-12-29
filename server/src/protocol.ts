@@ -137,6 +137,15 @@ export interface TrackRef {
   coverUrl?: string;
 }
 
+/** 公开房间列表和桥接共用显式白名单，不透传封面或后续新增的 TrackRef 字段。 */
+export type PublicTrack = Pick<TrackRef, 'source' | 'trackId' | 'title' | 'artists' | 'durationMs'>;
+
+export function trackView(track?: TrackRef | null): PublicTrack | null {
+  if (!track) return null;
+  const { source, trackId, title, artists, durationMs } = track;
+  return { source, trackId, title, artists: [...artists], durationMs };
+}
+
 export interface QueueItem {
   itemId: string;
   track: TrackRef;

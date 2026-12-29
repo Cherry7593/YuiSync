@@ -28,8 +28,6 @@ export interface MemberState {
   uuid: string;
   username: string;
   joinedAtMs: number;
-  /** 全局单调加入序号，同毫秒加入时保证顺位确定。 */
-  joinSeq: number;
   health: PlaybackHealth;
   /** 只有明确绑定当前队列项的健康状态才参与自动切歌。 */
   unavailableItemId?: string;
@@ -125,14 +123,13 @@ export class Room {
     return this.isHost(uuid) || this.permissions.membersCanControl;
   }
 
-  /** 单曲循环与置顶：仅房主 / 官方频道管理员，不随 `membersCanControl` 开放。 */
-  canLoopAndPin(uuid: string): boolean {
+  /** 房主 / 官方频道管理员。单曲循环、置顶和个人额度豁免不随 membersCanControl 开放。 */
+  canManage(uuid: string): boolean {
     return this.isOfficial ? this.isAdmin(uuid) : this.isHost(uuid);
   }
 
   canAddQueue(uuid: string): boolean {
-    if (this.isOfficial) return this.isAdmin(uuid) || this.permissions.membersCanAddQueue;
-    return this.isHost(uuid) || this.permissions.membersCanAddQueue;
+    return this.canManage(uuid) || this.permissions.membersCanAddQueue;
   }
 
   /** 房间层面公示的个人待播上限（FRIENDS 房不限）。 */
@@ -142,7 +139,7 @@ export class Room {
 
   /** 某成员实际受到的个人待播上限：房主与官方频道管理员豁免，0 表示不限。 */
   queueLimitFor(uuid: string): number {
-    if (this.isOfficial ? this.isAdmin(uuid) : this.isHost(uuid)) return 0;
+    if (this.canManage(uuid)) return 0;
     return this.maxQueuePerMember;
   }
 
@@ -308,11 +305,14 @@ export class Room {
   // ---------- 成员 ----------
 
   /** 顺位选出新房主：优先在线成员中最早加入者，其次任意最早加入者。 */
-  pickSuccessor(excludeUuid?: string): MemberState | null {
-    const candidates = [...this.members.values()].filter((m) => m.uuid !== excludeUuid);
-    const byJoin = (a: MemberState, b: MemberState) => a.joinSeq - b.joinSeq;
-    const online = candidates.filter((m) => m.presence === 'ONLINE').sort(byJoin);
-    return online[0] ?? candidates.sort(byJoin)[0] ?? null;
+  pickSuccessor(): MemberState | null {
+    // Map 保持加入顺序（同毫秒也确定）；断线恢复只修改成员，不会重新插入。
+    let first: MemberState | null = null;
+    for (const member of this.members.values()) {
+      if (member.presence === 'ONLINE') return member;
+      first ??= member;
+    }
+    return first;
   }
 
   memberView(m: MemberState): RoomMemberView {

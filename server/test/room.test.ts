@@ -242,6 +242,7 @@ describe('双客户端同房间：权威时间轴', () => {
     assert.equal(room.memberCount, 2);
     assert.equal(room.hostName, 'HostA');
     assert.equal(room.currentTrack.trackId, 'tone-b');
+    assert.deepEqual(Object.keys(room.currentTrack).sort(), ['artists', 'durationMs', 'source', 'title', 'trackId']);
     assert.equal(room.roomCode, undefined, '公开列表用 roomId 加入，不暴露房间码');
     await host.request('ROOM_UPDATE_SETTINGS', { visibility: 'FRIENDS' });
     const j2 = (await (await fetch(`${s.httpUrl}/api/v1/rooms/public`)).json()) as { rooms: unknown[] };

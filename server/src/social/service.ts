@@ -124,12 +124,9 @@ export class SocialService implements RoomHooks {
       entry.friends.push({ uuid: f.uuid, username: f.username });
     }
 
-    // activeRooms() 已包含官方频道（0 人也在）；官方频道永远置顶，其余按人数降序。
-    const publicRooms = rooms
-      .activeRooms()
-      .filter((r) => r.visibility === 'PUBLIC' && (r.isOfficial || !store.isBlockedEither(viewerUuid, r.hostUuid)))
-      .map((r) => this.roomSummary(r, viewerUuid))
-      .sort((a, b) => Number(b.isOfficial === true) - Number(a.isOfficial === true) || b.memberCount - a.memberCount);
+    const publicRooms = rooms.publicRooms()
+      .filter((r) => r.isOfficial || !store.isBlockedEither(viewerUuid, r.hostUuid))
+      .map((r) => this.roomSummary(r, viewerUuid));
 
     return {
       currentRoomId: rooms.roomOf(viewerUuid)?.roomId ?? null,

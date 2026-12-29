@@ -5,12 +5,14 @@ import {
   optionalString,
   ProtocolError,
   S2C,
+  trackView,
   validateHealth,
   validatePermissionsPatch,
   validatePositionMs,
   validateRoomName,
   validateTrack,
   validateVisibility,
+  type PublicTrack,
   type RoomPermissions,
   type RoomSnapshot,
   type TrackRef,
@@ -61,7 +63,7 @@ export interface PublicRoomInfo {
   memberCount: number;
   hostName: string;
   status: string;
-  currentTrack: Pick<TrackRef, 'source' | 'trackId' | 'title' | 'artists' | 'durationMs'> | null;
+  currentTrack: PublicTrack | null;
 }
 
 /**
@@ -117,7 +119,6 @@ export class RoomManager {
   private readonly codes = new Map<string, string>();
   private readonly userRoom = new Map<string, string>();
   private readonly now: () => number;
-  private joinSeq = 0;
   private hooks: RoomHooks | undefined;
   private observer: RoomChangeObserver | undefined;
   private official: Room | undefined;
@@ -194,14 +195,18 @@ export class RoomManager {
     return this.rooms.size;
   }
 
-  get maxRoomMembers(): number {
-    return this.opts.maxRoomMembers;
+  /** 官方频道启动时最先注册且不回收；普通房只展示有成员的。 */
+  *activeRooms(): Iterable<Room> {
+    for (const room of this.rooms.values()) {
+      if (room.isOfficial || room.members.size > 0) yield room;
+    }
   }
 
-  /** 当前有成员的房间（只读遍历用）；官方频道始终包含且排在第一位。 */
-  activeRooms(): Room[] {
-    const others = [...this.rooms.values()].filter((r) => !r.isOfficial && r.members.size > 0);
-    return this.official ? [this.official, ...others] : others;
+  publicRooms(): Room[] {
+    const visible: Room[] = [];
+    for (const room of this.activeRooms()) if (room.visibility === 'PUBLIC') visible.push(room);
+    return visible
+      .sort((a, b) => Number(b.isOfficial) - Number(a.isOfficial) || b.members.size - a.members.size);
   }
 
   getRoom(roomId: string): Room | undefined {
@@ -706,30 +711,16 @@ export class RoomManager {
   }
 
   listPublic(): PublicRoomInfo[] {
-    const out: PublicRoomInfo[] = [];
-    let official: PublicRoomInfo | null = null;
-    for (const room of this.rooms.values()) {
-      // 官方频道 0 人也返回。
-      if (room.visibility !== 'PUBLIC' || (room.members.size === 0 && !room.isOfficial)) continue;
-      const t = room.timeline.currentItem?.track;
-      const info: PublicRoomInfo = {
-        roomId: room.roomId,
-        isOfficial: room.isOfficial,
-        idlePlaying: room.timeline.currentItem?.isIdle === true,
-        name: room.name,
-        memberCount: room.members.size,
-        hostName: room.members.get(room.hostUuid)?.username ?? '',
-        status: room.timeline.status,
-        currentTrack: t
-          ? { source: t.source, trackId: t.trackId, title: t.title, artists: [...t.artists], durationMs: t.durationMs }
-          : null,
-      };
-      if (room.isOfficial) official = info;
-      else out.push(info);
-    }
-    out.sort((a, b) => b.memberCount - a.memberCount);
-    // 官方频道永远置顶。
-    return official ? [official, ...out] : out;
+    return this.publicRooms().map((room) => ({
+      roomId: room.roomId,
+      isOfficial: room.isOfficial,
+      idlePlaying: room.timeline.currentItem?.isIdle === true,
+      name: room.name,
+      memberCount: room.members.size,
+      hostName: room.members.get(room.hostUuid)?.username ?? '',
+      status: room.timeline.status,
+      currentTrack: trackView(room.timeline.currentItem?.track),
+    }));
   }
 
   close(): void {
@@ -750,7 +741,6 @@ export class RoomManager {
       uuid: actor.uuid,
       username: actor.username,
       joinedAtMs: nowMs,
-      joinSeq: ++this.joinSeq,
       health: 'BUFFERING',
       presence: 'ONLINE',
     };
@@ -990,7 +980,7 @@ export class RoomManager {
     const vote = room.voteSkip;
     if (!vote) return;
     let changed = false;
-    for (const uuid of [...vote.voters]) {
+    for (const uuid of vote.voters) {
       if (room.members.get(uuid)?.presence !== 'ONLINE') {
         vote.voters.delete(uuid);
         changed = true;
@@ -1048,7 +1038,7 @@ export class RoomManager {
   }
 
   private requireLoopAndPin(room: Room, uuid: string): void {
-    if (room.canLoopAndPin(uuid)) return;
+    if (room.canManage(uuid)) return;
     throw new ProtocolError(
       'PERMISSION_DENIED',
       room.isOfficial ? '官方公共频道仅管理员可操作单曲循环与置顶' : '仅房主可操作单曲循环与置顶',
