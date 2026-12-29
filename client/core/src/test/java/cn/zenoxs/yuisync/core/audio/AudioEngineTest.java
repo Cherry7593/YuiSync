@@ -65,6 +65,31 @@ class AudioEngineTest {
     }
 
     @Test
+    void bufferedLoadAndSeekBurstsKeepFinalTargetAndPause() throws Exception {
+        var source = MemoryPcmSource.playable();
+        engine = new AudioEngine(source, new MockAudioOutput());
+        TrackRef first = track(10_000);
+        TrackRef last = new TrackRef("test", "last", "末曲", List.of(), 10_000);
+        engine.setListener(new AudioEngine.Listener() {
+            @Override public void onStateChanged(PlaybackState state, TrackRef t) {
+                if (state != PlaybackState.BUFFERING || t != first) return;
+                // 回调返回前音频线程不会消费新指令，稳定制造积压。
+                for (int i = 0; i < 500; i++) engine.load(first, () -> 0, true);
+                engine.load(last, () -> 0, true);
+                engine.pause();
+                for (int i = 0; i <= 500; i++) {
+                    int target = i * 10;
+                    engine.seek(() -> target);
+                }
+            }
+        });
+        engine.load(first, () -> 0, true);
+        Await.until("末曲暂停", 2000, () -> engine.track() == last && engine.state() == PlaybackState.PAUSED);
+        assertEquals(5000, engine.positionMs(), 0.1);
+        assertEquals(2, source.opens.get());
+    }
+
+    @Test
     void nudgeSkipsForwardOrInsertsSilence() throws Exception {
         MemoryPcmSource src = new MemoryPcmSource(FMT, FMT.msToFrames(20_000), 0);
         engine = new AudioEngine(src, new MockAudioOutput());
