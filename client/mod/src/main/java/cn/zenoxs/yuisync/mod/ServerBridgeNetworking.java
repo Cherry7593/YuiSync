@@ -193,10 +193,8 @@ final class ServerBridgeNetworking {
             return CompletableFuture.completedFuture(cur);
         }
         if (j.roomId() == null) return session.client().joinRoom(j.roomCode());
-        return session.client().joinRoomById(j.roomId()).exceptionallyCompose(e -> {
-            if (j.roomCode() != null && SyncException.hasCode(e, "ROOM_NOT_FOUND")) return session.client().joinRoom(j.roomCode());
-            return CompletableFuture.failedFuture(e);
-        });
+        if (j.roomCode() == null) return session.client().joinRoomById(j.roomId());
+        return session.client().joinRoomWithFallback(j.roomId(), j.roomCode(), false);
     }
 
     private static boolean equalsIgnoreCase(String a, String b) {

@@ -173,7 +173,7 @@ class LoopPinSyncTest {
         }
     }
 
-    private record EntryAndLeave(CompletableFuture<RoomSnapshot> entry, CompletableFuture<Void> leave) {}
+    private record EntryAndNext(CompletableFuture<RoomSnapshot> entry, CompletableFuture<Void> next) {}
 
     @Test
     void pendingEntryAndImmediateLeaveClearTheOriginalLocalRoomExactlyOnce() throws Exception {
@@ -197,11 +197,11 @@ class LoopPinSyncTest {
                     };
                     var leave = guest.leaveRoom();
                     guest.addTrack(t("new", 60_000));
-                    return new EntryAndLeave(entry, leave);
+                    return new EntryAndNext(entry, leave);
                 }).get(5, TimeUnit.SECONDS);
                 if (mode == 3) pair.entry().get(5, TimeUnit.SECONDS);
                 else assertEquals(mode == 0 ? "INVALID_PAYLOAD" : "ROOM_NOT_FOUND", error(pair.entry()).code());
-                pair.leave().get(5, TimeUnit.SECONDS);
+                pair.next().get(5, TimeUnit.SECONDS);
                 assertEquals(List.of("left", "idle", "new"), events);
                 assertTrue(snap(guest).local());
                 assertNull(guest.onlineTransport().snapshot());
@@ -209,6 +209,50 @@ class LoopPinSyncTest {
                 assertTrue(snap(guest).queue().isEmpty());
                 guest.leaveRoom().get(5, TimeUnit.SECONDS);
             }
+        }
+    }
+
+    @Test
+    void fallbackDoesNotRejoinAfterLeaveOrReplaceANewerEntry() throws Exception {
+        var channel = Map.of("YUISYNC_CHANNEL_ENABLED", "true", "YUISYNC_CHANNEL_ID", "radio",
+                "YUISYNC_CHANNEL_CODE", "SERVER");
+        try (ServerProcess server = ServerProcess.start(channel, List.of());
+             YuiSyncClient guest = client(server, "Fallback", MemoryPcmSource.playable())) {
+            for (boolean codeFirst : List.of(true, false)) {
+                String id = codeFirst ? "radio" : "unknown-id";
+                String code = codeFirst ? "radio" : "SERVER";
+                // 两次请求先后入队后才允许读取响应，稳定覆盖首次 ROOM_NOT_FOUND 迟到。
+                var pair = guest.connection().request(Protocol.LOBBY_SNAPSHOT, new JsonObject(), ignored -> {
+                    var entry = guest.joinRoomWithFallback(id, code, codeFirst);
+                    return new EntryAndNext(entry, guest.leaveRoom());
+                }).get(5, TimeUnit.SECONDS);
+                pair.next().get(5, TimeUnit.SECONDS);
+                assertEquals("STALE_STATE", error(pair.entry()).code());
+                assertNull(guest.social().lobby().get(5, TimeUnit.SECONDS).currentRoomId());
+                assertTrue(snap(guest).local());
+
+                // 没有更晚的操作时，两种方向的正常回退都必须保留。
+                assertEquals("radio", guest.joinRoomWithFallback(id, code, codeFirst).get(5, TimeUnit.SECONDS).roomId());
+                guest.leaveRoom().get(5, TimeUnit.SECONDS);
+            }
+            var old = guest.connection().request(Protocol.LOBBY_SNAPSHOT, new JsonObject(), ignored -> {
+                var entry = guest.joinRoomWithFallback("radio", "radio", true);
+                return new EntryAndNext(entry, guest.createRoom("新房").thenApply(s -> null));
+            }).get(5, TimeUnit.SECONDS);
+            old.next().get(5, TimeUnit.SECONDS);
+            assertEquals("STALE_STATE", error(old.entry()).code());
+            assertEquals("新房", snap(guest).name());
+            assertEquals(snap(guest).roomId(), guest.social().lobby().get(5, TimeUnit.SECONDS).currentRoomId());
+            guest.leaveRoom().get(5, TimeUnit.SECONDS);
+
+            assertEquals("INVALID_PAYLOAD", error(guest.joinRoomWithFallback("radio", "x".repeat(17), true)).code());
+            var detached = guest.connection().request(Protocol.LOBBY_SNAPSHOT, new JsonObject(), ignored -> {
+                var entry = guest.joinRoomWithFallback("radio", "radio", true);
+                guest.rooms().detachOnline(false);
+                return entry;
+            }).get(5, TimeUnit.SECONDS);
+            assertEquals("STALE_STATE", error(detached).code());
+            assertNull(guest.social().lobby().get(5, TimeUnit.SECONDS).currentRoomId());
         }
     }
 

@@ -267,6 +267,11 @@ public final class YuiSyncClient implements AutoCloseable {
         return bridge.manualRoomChange(rooms.joinRoomById(roomId));
     }
 
+    /** 兼容旧指令和服务器推送：仅房间不存在时尝试另一个标识。 */
+    public CompletableFuture<RoomSnapshot> joinRoomWithFallback(String roomId, String roomCode, boolean codeFirst) {
+        return bridge.manualRoomChange(rooms.joinRoomWithFallback(roomId, roomCode, codeFirst));
+    }
+
     public CompletableFuture<Void> leaveRoom() {
         return bridge.manualRoomChange(rooms.leaveRoom());
     }

@@ -2,7 +2,6 @@ package cn.zenoxs.yuisync.mod;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.StatusReport;
-import cn.zenoxs.yuisync.core.YuiSyncClient;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeProtocol;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.netease.NeteaseClient;
@@ -126,13 +125,7 @@ final class YuiSyncCommands {
 
     private static CompletableFuture<RoomSnapshot> joinLocal(YuiSyncSession session, String raw) {
         String arg = raw.trim();
-        YuiSyncClient c = session.client();
-        boolean codeFirst = ServerBridgeProtocol.looksLikeRoomCode(arg);
-        CompletableFuture<RoomSnapshot> first = codeFirst ? c.joinRoom(arg) : c.joinRoomById(arg);
-        return first.exceptionallyCompose(e -> {
-            if (!SyncException.hasCode(e, "ROOM_NOT_FOUND")) return CompletableFuture.failedFuture(e);
-            return codeFirst ? c.joinRoomById(arg) : c.joinRoom(arg);
-        });
+        return session.client().joinRoomWithFallback(arg, arg, ServerBridgeProtocol.looksLikeRoomCode(arg));
     }
 
     /** 未知子指令（share / mute 等服务端插件指令）：多人服中原样转发，否则显示用法。 */

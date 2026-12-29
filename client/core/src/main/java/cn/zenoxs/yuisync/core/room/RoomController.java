@@ -41,7 +41,7 @@ public final class RoomController implements AutoCloseable {
     private final List<Consumer<RoomSnapshot>> snapshotListeners = new CopyOnWriteArrayList<>();
     private volatile OnlineRoomTransport online;
     private volatile RoomTransport active;
-    /** ROOM_JOIN 已发送、尚未切换快照时，离开也必须排在同一连接的入房请求之后。 */
+    /** 以首次请求的引用标识整次入房意图（含兼容回退），直至房间线程应用快照。 */
     private final AtomicReference<CompletableFuture<RoomSnapshot>> joining = new AtomicReference<>();
     /** 私人房间发起入房后立即离开：本地已重置，只等同一连接撤销可能成功的入房。 */
     private CompletableFuture<Void> withdrawing;
@@ -243,17 +243,34 @@ public final class RoomController implements AutoCloseable {
 
     // ======================= 操作 =======================
 
-    private synchronized CompletableFuture<RoomSnapshot> enterOnline(
+    private CompletableFuture<RoomSnapshot> enterOnline(
             Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> request) {
+        return enterOnline(request, null);
+    }
+
+    private synchronized CompletableFuture<RoomSnapshot> enterOnline(
+            Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> request,
+            Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> fallback) {
         OnlineRoomTransport t = online;
         if (t == null) return CompletableFuture.failedFuture(new SyncException("OFFLINE", "请先用 /yuisync connect 连接同步服"));
-        CompletableFuture<RoomSnapshot> result = request.apply(t).thenApplyAsync(room -> {
+        var first = request.apply(t);
+        joining.set(first);
+        var entry = fallback == null ? first : first.exceptionallyCompose(e -> {
+            if (!SyncException.hasCode(e, "ROOM_NOT_FOUND")) return CompletableFuture.failedFuture(e);
+            // 与离房、切服和新入房共用入队锁；绝不拿新连接重试旧服务器的 ID 或房间码。
+            synchronized (this) {
+                if (online != t || joining.get() != first) {
+                    return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "入房请求已失效"));
+                }
+                return fallback.apply(t);
+            }
+        });
+        var result = entry.thenApplyAsync(room -> {
             if (online != t) throw new SyncException("STALE_STATE", "同步服已变化");
             // 完整快照已由 sink 排在此回调之前，不能在此重放已撤销的入房。
             return room;
         }, loop);
-        joining.set(result);
-        result.whenComplete((s, e) -> joining.compareAndSet(result, null));
+        result.whenComplete((s, e) -> joining.compareAndSet(first, null));
         return result;
     }
 
@@ -278,6 +295,11 @@ public final class RoomController implements AutoCloseable {
     /** 按 roomId 加入（接受房间邀请）。 */
     public CompletableFuture<RoomSnapshot> joinRoomById(String roomId) {
         return enterOnline(t -> t.joinById(roomId));
+    }
+
+    public CompletableFuture<RoomSnapshot> joinRoomWithFallback(String roomId, String roomCode, boolean codeFirst) {
+        return codeFirst ? enterOnline(t -> t.join(roomCode), t -> t.joinById(roomId))
+                : enterOnline(t -> t.joinById(roomId), t -> t.join(roomCode));
     }
 
     private void switchToOnline(OnlineRoomTransport t, RoomSnapshot s) {
