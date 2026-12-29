@@ -154,6 +154,43 @@ class LoopPinSyncTest {
     }
 
     @Test
+    void detachKeepsElapsedPlaybackQueueAndLoop() throws Exception {
+        try (ServerProcess server = ServerProcess.start();
+             YuiSyncClient host = client(server, "Detach", MemoryPcmSource.playable())) {
+            host.createRoom("断开", "PUBLIC").get(5, TimeUnit.SECONDS);
+            host.addTracks(List.of(t("a", 60_000), t("b", 60_000))).get(5, TimeUnit.SECONDS);
+            Await.until("起播", 3000, () -> snap(host).currentItem() != null);
+            loop(host, true).get(5, TimeUnit.SECONDS);
+            Await.until("播放已超过锚点", 3000, () -> host.rooms().expectedPositionMs() >= 350);
+            host.disconnect();
+            Await.until("降级到本地", 3000, () -> snap(host).local() && snap(host).currentItem() != null);
+            assertTrue(snap(host).timeline().anchorPositionMs() >= 300, "不能退回起播锚点");
+            assertTrue(snap(host).timeline().singleLoop());
+            assertEquals("b", snap(host).queue().getFirst().track().trackId());
+        }
+    }
+
+    @Test
+    void immediateLeaveQueuesBehindCreateAndJoinByCode() throws Exception {
+        try (ServerProcess server = ServerProcess.start();
+             YuiSyncClient host = client(server, "Owner", MemoryPcmSource.playable());
+             YuiSyncClient guest = client(server, "Visitor", MemoryPcmSource.playable())) {
+            var room = host.createRoom("一起听", "PUBLIC").get(5, TimeUnit.SECONDS);
+            var create = guest.createRoom("临时房");
+            guest.leaveRoom().get(5, TimeUnit.SECONDS);
+            create.get(5, TimeUnit.SECONDS);
+            assertTrue(snap(guest).local());
+            assertNull(guest.onlineTransport().snapshot());
+            var join = guest.joinRoom(room.roomCode());
+            guest.leaveRoom().get(5, TimeUnit.SECONDS);
+            join.get(5, TimeUnit.SECONDS);
+            assertTrue(snap(guest).local());
+            assertNull(guest.onlineTransport().snapshot());
+            Await.until("服务端也已离房", 3000, () -> snap(host).members().size() == 1);
+        }
+    }
+
+    @Test
     void officialChannelAllowsAdminOnly() throws Exception {
         try (ServerProcess server = ServerProcess.start(Map.of("YUISYNC_CHANNEL_ENABLED", "true",
                      "YUISYNC_ADMIN_UUIDS", ServerProcess.devUuid("LoopAdmin")));

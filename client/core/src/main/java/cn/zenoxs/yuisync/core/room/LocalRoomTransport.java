@@ -157,12 +157,7 @@ public final class LocalRoomTransport implements RoomTransport {
 
     /** 导出当前状态，供升级为在线房间。没有曲目时返回 null。 */
     public synchronized InitialState exportInitial() {
-        if (timeline.currentItem() == null && queue.isEmpty()) return null;
-        List<TrackRef> q = queue.stream().map(QueueItem::track).toList();
-        TrackRef cur = timeline.currentItem() == null ? null : timeline.currentItem().track();
-        return new InitialState(cur, (long) timeline.positionAt(time.nowMs()),
-                timeline.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING, q,
-                timeline.singleLoop());
+        return InitialState.from(snapshot, serverNowMs());
     }
 
     /** 清空为闲置私人房间（不推送）。 */

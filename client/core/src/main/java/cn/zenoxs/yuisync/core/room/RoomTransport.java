@@ -3,6 +3,7 @@ package cn.zenoxs.yuisync.core.room;
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.model.PlaybackHealth;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
+import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.sync.SyncException;
 
@@ -94,9 +95,17 @@ public interface RoomTransport {
     /** 仅针对给定快照的当前曲目上报；私人房间返回本机实际执行的动作。 */
     HealthAction reportHealth(RoomSnapshot snapshot, PlaybackHealth health);
 
-    /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列 / 单曲循环。 */
+    /** 本地与在线房间双向迁移时携带的当前曲目 / 进度 / 队列 / 单曲循环。 */
     record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue,
                         boolean singleLoop) {
+        static InitialState from(RoomSnapshot snapshot, double serverNowMs) {
+            if (snapshot == null || (snapshot.currentItem() == null && snapshot.queue().isEmpty())) return null;
+            var timeline = snapshot.timeline();
+            TrackRef track = snapshot.currentItem() == null ? null : snapshot.currentItem().track();
+            return new InitialState(track, (long) timeline.positionAt(serverNowMs), timeline.status(),
+                    snapshot.queue().stream().map(QueueItem::track).toList(), timeline.singleLoop());
+        }
+
         public InitialState {
             queue = queue == null ? List.of() : List.copyOf(queue);
         }
