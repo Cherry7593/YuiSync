@@ -30,7 +30,7 @@ import java.util.logging.Logger;
  *   <li>起点靠后：容器支持时用 Range 从目标处拉流，并在后台低优先级预缓存整首；</li>
  *   <li>所有网络读取都有卡死看门狗（默认 15 秒）。</li>
  * </ul>
- * 音频直链只存在于本类与 Resolver 内部，绝不离开本机（ADR-002）。
+ * 本类不外传、不记录音频直链（ADR-002）。{@code cache} 为 null 时只在内存中流式播放，不落盘也不预缓存。
  */
 public class HttpAudioSource implements MusicSourceProvider {
     private static final Logger LOG = Logger.getLogger("YuiSync/HttpSource");
@@ -91,7 +91,7 @@ public class HttpAudioSource implements MusicSourceProvider {
     public AudioStreamDecoder open(TrackRef track, long startMs) throws IOException, InterruptedException {
         Resolved r = resolver.resolve(track);
         AudioContainer c = r.container();
-        Optional<Path> cached = cache.lookup(r.cacheKey());
+        Optional<Path> cached = cache == null ? Optional.empty() : cache.lookup(r.cacheKey());
         if (cached.isPresent()) {
             try {
                 return c.openFile(cached.get(), startMs);
@@ -130,6 +130,16 @@ public class HttpAudioSource implements MusicSourceProvider {
         if (code != 200) {
             res.body().close();
             throw statusError(code);
+        }
+        if (cache == null) {
+            InputStream in = guard(res);
+            try {
+                return r.container().openSequential(in, startMs, x -> {
+                });
+            } catch (IOException | RuntimeException e) {
+                in.close();
+                throw e;
+            }
         }
         long len = res.headers().firstValueAsLong("content-length").orElse(-1);
         CachingInputStream tee = new CachingInputStream(guard(res), cache, r.cacheKey(), len);
@@ -182,7 +192,7 @@ public class HttpAudioSource implements MusicSourceProvider {
 
     @Override
     public void prefetch(TrackRef track) {
-        if (!supports(track)) return;
+        if (cache == null || !supports(track)) return;
         String marker = track.key();
         if (!prefetching.add(marker)) return;
         try {

@@ -323,6 +323,9 @@ public final class NeteaseClient {
 
     // ======================= 合法音频地址 =======================
 
+    /** 接口未给出 {@code expi} 时的直链有效期。 */
+    private static final long DEFAULT_EXPIRES_SEC = 1200;
+
     /**
      * 用本机登录态（未登录为游客）请求完整音频地址。试听片段 / 空地址 / 无版权一律抛 {@link TrackUnavailableException}。
      */
@@ -355,7 +358,8 @@ public final class NeteaseClient {
         }
         int br = item.has("br") && !item.get("br").isJsonNull() ? item.get("br").getAsInt() : 0;
         long size = item.has("size") && !item.get("size").isJsonNull() ? item.get("size").getAsLong() : -1;
-        return new PlayableUrl(id, URI.create(url), br, "mp3", size);
+        long expi = item.has("expi") && !item.get("expi").isJsonNull() ? item.get("expi").getAsLong() : 0;
+        return new PlayableUrl(id, URI.create(url), br, "mp3", size, (expi > 0 ? expi : DEFAULT_EXPIRES_SEC) * 1000);
     }
 
     // ======================= 解析 =======================

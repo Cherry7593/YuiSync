@@ -23,6 +23,10 @@ public final class TestAudioHttpServer implements AutoCloseable {
         NORMAL,
         /** 声明完整 Content-Length，只发一半后不再发送也不关闭连接（卡死）。 */
         STALL_AFTER_HALF,
+        /** 声明完整 Content-Length，发一半后直接断开连接。 */
+        ABORT_AFTER_HALF,
+        /** 收到请求后不回响应头（卡死）。 */
+        STALL_HEADERS,
         /** 不声明长度（chunked），只发一半就「正常」结束。 */
         TRUNCATE_CHUNKED
     }
@@ -65,6 +69,13 @@ public final class TestAudioHttpServer implements AutoCloseable {
         String id = ex.getRequestURI().getPath().substring("/audio/".length());
         String range = ex.getRequestHeaders().getFirst("Range");
         requests.add(id + " " + (range == null ? "FULL" : range));
+        if (mode == Mode.STALL_HEADERS) {
+            try {
+                Thread.sleep(60_000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         byte[] data = files.get(id);
         if (data == null) {
             ex.sendResponseHeaders(404, -1);
@@ -89,6 +100,11 @@ public final class TestAudioHttpServer implements AutoCloseable {
         Mode md = mode;
         int sendLen = md == Mode.NORMAL ? len : len / 2;
         ex.sendResponseHeaders(status, md == Mode.TRUNCATE_CHUNKED ? 0 : len);
+        if (md == Mode.ABORT_AFTER_HALF) {
+            ex.getResponseBody().write(data, start, sendLen);
+            ex.getResponseBody().flush();
+            throw new IOException("模拟断流"); // 未关闭响应就抛错，HttpServer 会直接断开连接
+        }
         try (OutputStream out = ex.getResponseBody()) {
             int pos = start;
             int limit = start + sendLen;

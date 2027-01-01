@@ -215,7 +215,7 @@ public final class RoomScreen extends BaseScreen {
         // 无 VIP / 无版权降级提示（窄栏自动折两行）
         PlaybackState state = client().engine().state();
         String notice = track == null || (s.local() && state == PlaybackState.UNAVAILABLE) ? null
-                : RoomView.degradeNotice(state, client().engine().lastError());
+                : RoomView.degradeNotice(state, client().engine().lastError(), client().rooms().streamShareStatus());
         List<String> noticeLines = notice == null ? List.of() : g.wrap(notice, iw - 8, 2);
         // 封面按剩余空间自适应：先保证标题 / 提示 / 进度 / 播控 / 两行歌词放得下
         int reserved = 24 + (noticeLines.isEmpty() ? 0 : noticeLines.size() * 10 + 8) + 24 + 30 + 20 + 26 + (fmOn ? 18 : 0)

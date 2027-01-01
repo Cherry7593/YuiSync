@@ -60,7 +60,7 @@ public final class RoomController implements AutoCloseable {
         this.loop.setRemoveOnCancelPolicy(true);
         this.local = new LocalRoomTransport(time, loop, selfName);
         this.active = local;
-        this.coordinator = new PlaybackCoordinator(engine, source, () -> active, notices);
+        this.coordinator = new PlaybackCoordinator(engine, source, () -> active, notices, this::post);
         this.snapshot.set(local.snapshot());
         local.setSink(s -> post(() -> onTransportSnapshot(local, s)));
         engine.setListener(new AudioEngine.Listener() {
@@ -125,6 +125,32 @@ public final class RoomController implements AutoCloseable {
             public void connectionChanged(boolean isConnected) {
                 post(() -> onConnectionChanged(t, isConnected));
             }
+
+            @Override
+            public void resumeFailed() {
+                postIfActive(coordinator::onResumeFailed);
+            }
+
+            @Override
+            public void streamShareNeeded(String itemId, boolean refresh) {
+                postIfActive(() -> coordinator.onShareNeeded(itemId, refresh));
+            }
+
+            @Override
+            public void streamShareGranted(String itemId, String shareId, String url, long expiresInMs) {
+                postIfActive(() -> coordinator.onShareGranted(itemId, shareId, url, expiresInMs));
+            }
+
+            @Override
+            public void streamShareRevoked(String shareId) {
+                postIfActive(() -> coordinator.onShareRevoked(shareId));
+            }
+
+            private void postIfActive(Runnable r) {
+                post(() -> {
+                    if (active == t) r.run();
+                });
+            }
         });
     }
 
@@ -167,6 +193,7 @@ public final class RoomController implements AutoCloseable {
     private void onConnectionChanged(OnlineRoomTransport t, boolean isConnected) {
         if (online != t) return;
         connected = isConnected;
+        if (!isConnected) coordinator.onDisconnected();
         if (fallbackTimer != null) {
             fallbackTimer.cancel(false);
             fallbackTimer = null;
@@ -231,6 +258,11 @@ public final class RoomController implements AutoCloseable {
     /** 期望进度（房间时间轴 + 已校准时钟）。 */
     public double expectedPositionMs() {
         return coordinator.expectedMs();
+    }
+
+    /** 当前曲目在本机的共享音源状态。 */
+    public StreamShareStatus streamShareStatus() {
+        return coordinator.shareStatus();
     }
 
     public long softResyncs() {
@@ -412,5 +444,6 @@ public final class RoomController implements AutoCloseable {
     @Override
     public void close() {
         loop.shutdown();
+        coordinator.close();
     }
 }

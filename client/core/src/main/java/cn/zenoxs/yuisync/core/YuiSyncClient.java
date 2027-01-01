@@ -8,6 +8,7 @@ import cn.zenoxs.yuisync.core.audio.HttpWavSource;
 import cn.zenoxs.yuisync.core.audio.JavaSoundOutput;
 import cn.zenoxs.yuisync.core.audio.MusicSourceProvider;
 import cn.zenoxs.yuisync.core.audio.PlaybackState;
+import cn.zenoxs.yuisync.core.audio.SharedStreamSource;
 import cn.zenoxs.yuisync.core.bridge.ServerBridgeState;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.PlaybackTimeline;
@@ -76,8 +77,11 @@ public final class YuiSyncClient implements AutoCloseable {
         this.audioHttp = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
                 .followRedirects(HttpClient.Redirect.NORMAL).connectTimeout(Duration.ofSeconds(10)).build();
         b.extraSources.forEach(sources::register);
-        this.engine = new AudioEngine(sources, b.output.get());
-        this.rooms = new RoomController(b.time, engine, sources, b.username, b.driftCheckIntervalMs, b.notices);
+        // 共享音源使用自己的 HTTP 客户端，与本机网易云请求完全隔离。
+        SharedStreamSource playable = b.shareHttp == null ? new SharedStreamSource(sources)
+                : new SharedStreamSource(sources, b.shareHttp);
+        this.engine = new AudioEngine(playable, b.output.get());
+        this.rooms = new RoomController(b.time, engine, playable, b.username, b.driftCheckIntervalMs, b.notices);
     }
 
     public static Builder builder() {
@@ -96,6 +100,7 @@ public final class YuiSyncClient implements AutoCloseable {
         private Consumer<String> notices = m -> {
         };
         private SyncConnection.Options syncOptions = SyncConnection.Options.defaults();
+        private Supplier<HttpClient> shareHttp;
         private final Map<String, MusicSourceProvider> extraSources = new LinkedHashMap<>();
 
         /** 默认同步服地址（{@link #connect()} 使用）；可不设，稍后用 {@link #connect(String, MojangJoinHook)} 指定。 */
@@ -146,6 +151,12 @@ public final class YuiSyncClient implements AutoCloseable {
 
         public Builder syncOptions(SyncConnection.Options v) {
             syncOptions = v;
+            return this;
+        }
+
+        /** 替换共享音源专用 HTTP 客户端的创建方式（测试用；不得带 Cookie 或跟随重定向）。 */
+        public Builder shareHttp(Supplier<HttpClient> v) {
+            shareHttp = v;
             return this;
         }
 

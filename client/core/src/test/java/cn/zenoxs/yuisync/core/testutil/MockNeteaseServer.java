@@ -57,6 +57,11 @@ public final class MockNeteaseServer implements AutoCloseable {
     public volatile int fmGuestRejects = 0;
     /** 非 null 时，取流请求等它放行后才返回（模拟在途请求）。 */
     public volatile CountDownLatch holdPlayerUrl;
+    /** 非 null 时完整音频地址改用这个前缀并带上递增签名（模拟真实 CDN 直链，配合 {@link CdnHttpClient}）。 */
+    public volatile String cdnPrefix;
+    /** 非 null 时取流响应带上该有效期（秒）。 */
+    public volatile Integer expi;
+    private final AtomicInteger signSeq = new AtomicInteger();
     private final AtomicInteger fmSeq = new AtomicInteger();
 
     public MockNeteaseServer() throws IOException {
@@ -351,7 +356,9 @@ public final class MockNeteaseServer implements AutoCloseable {
         o.addProperty("type", "mp3");
         o.addProperty("br", 128000);
         o.add("freeTrialInfo", null);
-        String full = audio.url("steps-cbr128.mp3").toString();
+        String full = cdnPrefix == null ? audio.url("steps-cbr128.mp3").toString()
+                : cdnPrefix + "steps-cbr128.mp3?vuutv=SIGNATURE" + signSeq.incrementAndGet();
+        if (expi != null) o.addProperty("expi", expi);
         switch ((int) id) {
             case 1001 -> {
                 o.addProperty("fee", 8);

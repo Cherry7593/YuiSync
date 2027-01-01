@@ -1,6 +1,7 @@
 package cn.zenoxs.yuisync.core.room;
 
 import cn.zenoxs.yuisync.core.Messages;
+import cn.zenoxs.yuisync.core.audio.ShareableStream;
 import cn.zenoxs.yuisync.core.model.PlaybackHealth;
 import cn.zenoxs.yuisync.core.model.PlaybackTimeline;
 import cn.zenoxs.yuisync.core.model.QueueItem;
@@ -44,6 +45,21 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
 
         default void connectionChanged(boolean connected) {
         }
+
+        /** 已重连但没能恢复房间（超时等），快照仍是断线前的。 */
+        default void resumeFailed() {
+        }
+
+        /** 同步服询问本机能否提供当前曲目的共享音源。 */
+        default void streamShareNeeded(String itemId, boolean refresh) {
+        }
+
+        /** 收到共享直链（未校验，使用前必须过白名单；不得记录日志）。 */
+        default void streamShareGranted(String itemId, String shareId, String url, long expiresInMs) {
+        }
+
+        default void streamShareRevoked(String shareId) {
+        }
     }
 
     /** 批量入队分片：每片最多首数与序列化字节数（远离服务端 64KB 帧上限）。 */
@@ -60,7 +76,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
     private volatile RoomSnapshot current;
     private long generation;
     private volatile long readyGeneration;
-    private record HealthReport(String roomId, String itemId, PlaybackHealth health) {}
+    private record HealthReport(String roomId, String itemId, PlaybackHealth health, boolean sharedStream) {}
     private volatile HealthReport lastHealth;
     private final AtomicLong staleDropped = new AtomicLong();
     /**
@@ -387,19 +403,44 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
 
     @Override
     public HealthAction reportHealth(RoomSnapshot s, PlaybackHealth health) {
+        return reportHealth(s, health, false);
+    }
+
+    @Override
+    public HealthAction reportHealth(RoomSnapshot s, PlaybackHealth health, boolean sharedStream) {
         if (current == null || s.local() || s.currentItem() == null) return HealthAction.NONE;
-        HealthReport report = new HealthReport(s.roomId(), s.currentItem().itemId(), health);
+        HealthReport report = new HealthReport(s.roomId(), s.currentItem().itemId(), health, sharedStream);
         if (report.equals(lastHealth)) return HealthAction.NONE;
         lastHealth = report;
         JsonObject d = new JsonObject();
         d.addProperty("roomId", report.roomId());
         d.addProperty("itemId", report.itemId());
         d.addProperty("health", health.name());
+        if (sharedStream) d.addProperty("sharedStream", true);
         conn.request(Protocol.MEMBER_HEALTH_REPORT, d).exceptionally(e -> {
             if (lastHealth == report) lastHealth = null;
             return null;
         });
         return HealthAction.NONE;
+    }
+
+    @Override
+    public CompletableFuture<Boolean> requestStreamShare(String roomId, String itemId, String staleShareId) {
+        JsonObject d = new JsonObject();
+        d.addProperty("roomId", roomId);
+        d.addProperty("itemId", itemId);
+        if (staleShareId != null) d.addProperty("staleShareId", staleShareId);
+        return conn.request(Protocol.STREAM_SHARE_REQUEST, d).thenApply(f -> !"NONE".equals(Protocol.str(f.d(), "status")));
+    }
+
+    @Override
+    public void offerStreamShare(String roomId, String itemId, ShareableStream stream) {
+        JsonObject d = new JsonObject();
+        d.addProperty("roomId", roomId);
+        d.addProperty("itemId", itemId);
+        d.addProperty("streamUrl", stream.url());
+        d.addProperty("expiresInMs", stream.expiresInMs());
+        conn.request(Protocol.STREAM_SHARE_OFFER, d).exceptionally(e -> null);
     }
 
     private CompletableFuture<Void> ack(String op, JsonObject d) {
@@ -455,6 +496,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 // 不再先推空快照，否则控制器会先清空本地房间，随后的 roomLost 因适配层已切走被忽略。
                 if (last != null) events.roomLost(last, se.getMessage());
             } else {
+                events.resumeFailed();
                 events.notice("恢复房间失败：" + SyncException.describe(c));
             }
             readyGeneration = ++generation;
@@ -517,7 +559,8 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 Integer maxQueue = d.has("maxQueuePerMember") && !d.get("maxQueuePerMember").isJsonNull()
                         ? (int) Protocol.num(d, "maxQueuePerMember") : null;
                 publish(cur.withSettings(Protocol.str(d, "name"), Protocol.str(d, "visibility"),
-                        Protocol.parsePermissions(d.get("permissions")), maxQueue));
+                        Protocol.parsePermissions(d.get("permissions")), maxQueue,
+                        Protocol.bool(d, "streamShare")));
             }
             case Protocol.ROOM_VOTE_SKIP_UPDATE -> {
                 VoteSkipState v = Protocol.parseVoteSkip(d.get("voteSkip"));
@@ -530,6 +573,11 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
                 if (Objects.equals(v, cur.voteSkip())) return;
                 publish(cur.withVoteSkip(v));
             }
+            case Protocol.STREAM_SHARE_NEEDED ->
+                    events.streamShareNeeded(Protocol.str(d, "itemId"), Protocol.bool(d, "refresh"));
+            case Protocol.STREAM_SHARE_GRANT -> events.streamShareGranted(Protocol.str(d, "itemId"),
+                    Protocol.str(d, "shareId"), Protocol.str(d, "streamUrl"), Protocol.num(d, "expiresInMs"));
+            case Protocol.STREAM_SHARE_REVOKED -> events.streamShareRevoked(Protocol.str(d, "shareId"));
             default -> {
                 // 未知事件忽略（协议向后兼容）
             }

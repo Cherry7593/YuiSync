@@ -43,6 +43,10 @@ public final class Protocol {
     /** 开关当前曲目的单曲循环 {@code { enabled, itemId?, roomId? }}。 */
     public static final String PLAYBACK_SET_LOOP = "PLAYBACK_SET_LOOP";
     public static final String MEMBER_HEALTH_REPORT = "MEMBER_HEALTH_REPORT";
+    /** 请求当前曲目的同房共享音源 {@code { roomId, itemId, staleShareId? }}（仅 {@code streamShare} 房间）。 */
+    public static final String STREAM_SHARE_REQUEST = "STREAM_SHARE_REQUEST";
+    /** 应询提供限时直链 {@code { roomId, itemId, streamUrl, expiresInMs }}。 */
+    public static final String STREAM_SHARE_OFFER = "STREAM_SHARE_OFFER";
     // 社交（阶段四 B）
     public static final String FRIEND_LIST = "FRIEND_LIST";
     public static final String FRIEND_REQUEST_SEND = "FRIEND_REQUEST_SEND";
@@ -70,6 +74,9 @@ public final class Protocol {
     public static final String ROOM_QUEUE_UPDATE = "ROOM_QUEUE_UPDATE";
     /** 投票切歌状态变化 {@code { roomId, voteSkip: VoteSkipState | null }}。 */
     public static final String ROOM_VOTE_SKIP_UPDATE = "ROOM_VOTE_SKIP_UPDATE";
+    public static final String STREAM_SHARE_NEEDED = "STREAM_SHARE_NEEDED";
+    public static final String STREAM_SHARE_GRANT = "STREAM_SHARE_GRANT";
+    public static final String STREAM_SHARE_REVOKED = "STREAM_SHARE_REVOKED";
     public static final String FRIEND_REQUEST_RECEIVED = "FRIEND_REQUEST_RECEIVED";
     public static final String FRIEND_UPDATED = "FRIEND_UPDATED";
     public static final String FRIEND_REMOVED = "FRIEND_REMOVED";
@@ -135,7 +142,8 @@ public final class Protocol {
 
     public static RoomMember parseMember(JsonObject o) {
         return new RoomMember(str(o, "uuid"), str(o, "username"), o.has("isHost") && o.get("isHost").getAsBoolean(),
-                str(o, "playbackHealth"), str(o, "presence"), num(o, "joinedAtMs"), bool(o, "isAdmin"));
+                str(o, "playbackHealth"), str(o, "presence"), num(o, "joinedAtMs"), bool(o, "isAdmin"),
+                bool(o, "sharedStream"));
     }
 
     public static List<QueueItem> parseQueue(JsonArray a) {
@@ -150,7 +158,8 @@ public final class Protocol {
         return new RoomSnapshot(str(o, "roomId"), str(o, "roomCode"), str(o, "name"), false, str(o, "hostUuid"),
                 members, parseQueue(o.getAsJsonArray("queue")), num(o, "queueVersion"),
                 parseTimeline(o.getAsJsonObject("timeline")), str(o, "visibility"), parsePermissions(o.get("permissions")),
-                bool(o, "isOfficial"), (int) num(o, "maxQueuePerMember"), parseVoteSkip(o.get("voteSkip")));
+                bool(o, "isOfficial"), (int) num(o, "maxQueuePerMember"), parseVoteSkip(o.get("voteSkip")),
+                bool(o, "streamShare"));
     }
 
     /** 缺失 / null / 非对象表示没有进行中的投票。 */

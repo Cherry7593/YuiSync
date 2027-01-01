@@ -2,12 +2,14 @@ package cn.zenoxs.yuisync.core.ui;
 
 import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.audio.PlaybackState;
+import cn.zenoxs.yuisync.core.audio.SharedStreamException;
 import cn.zenoxs.yuisync.core.audio.TrackUnavailableException;
 import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.RoomMember;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.model.VoteSkipState;
 import cn.zenoxs.yuisync.core.room.RoomSnapshot;
+import cn.zenoxs.yuisync.core.room.StreamShareStatus;
 import cn.zenoxs.yuisync.core.sync.social.SocialModels.RoomSummary;
 
 import java.util.List;
@@ -152,20 +154,31 @@ public final class RoomView {
             case "BUFFERING", "ERROR" -> Labels.HEALTH_BUFFERING;
             case "UNAVAILABLE_VIP" -> Labels.HEALTH_NO_VIP;
             case "UNAVAILABLE_COPYRIGHT" -> Labels.HEALTH_NO_COPYRIGHT;
-            default -> Labels.HEALTH_SYNCED;
+            default -> m.sharedStream() ? Labels.HEALTH_SHARED : Labels.HEALTH_SYNCED;
         };
     }
 
     /** 成员状态是否属于「需要注意」（用于次要强调色）。 */
     public static boolean memberDegraded(RoomMember m) {
         String s = memberStatus(m);
-        return !Labels.HEALTH_SYNCED.equals(s);
+        return !Labels.HEALTH_SYNCED.equals(s) && !Labels.HEALTH_SHARED.equals(s);
     }
 
     /** 在线且多人时的人数角标，否则 null。 */
     public static String listenersBadge(RoomSnapshot s) {
         if (s == null || s.local() || s.members().size() < 2) return null;
         return Labels.listeners(s.members().size());
+    }
+
+    /** 含同房共享音源的提示条：使用中 / 失效时用共享文案，其余沿用 {@link #degradeNotice(PlaybackState, Throwable)}。 */
+    public static String degradeNotice(PlaybackState state, Throwable lastError, StreamShareStatus share) {
+        boolean playing = state == PlaybackState.PLAYING || state == PlaybackState.PAUSED;
+        if (share == StreamShareStatus.PLAYING && playing) return Messages.STREAM_SHARED;
+        boolean muted = state == PlaybackState.UNAVAILABLE
+                || (state == PlaybackState.ERROR && lastError instanceof SharedStreamException);
+        if (!muted) return degradeNotice(state, lastError);
+        return share == StreamShareStatus.FAILED ? Messages.STREAM_SHARE_LOST
+                : degradeNotice(PlaybackState.UNAVAILABLE, lastError);
     }
 
     /** 本机降级提示条（无 VIP / 无版权 / 加载失败），正常时 null。 */

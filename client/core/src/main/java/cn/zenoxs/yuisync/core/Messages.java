@@ -31,6 +31,8 @@ public final class Messages {
     public static final String SKIPPED_COPYRIGHT = "当前歌曲暂无版权，已自动跳过";
     public static final String NO_PLAYABLE_VIP = "当前歌曲需要网易云 VIP，队列中暂无可播曲目";
     public static final String NO_PLAYABLE_COPYRIGHT = "当前歌曲暂无版权，队列中暂无可播曲目";
+    public static final String STREAM_SHARED = "正在通过同房成员共享音源播放";
+    public static final String STREAM_SHARE_LOST = "共享音源暂时不可用，已静音同步房间进度";
     public static final String LOAD_FAILED = "歌曲加载失败，等待下一首";
 
     // 房间与操作
