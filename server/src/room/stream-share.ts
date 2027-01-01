@@ -80,7 +80,7 @@ interface Grant {
 interface Holding {
   shareId: string;
   providerUuid: string;
-  /** 已作废但持有者当时离线，恢复连接时补发撤销。 */
+  /** 已作废。撤销帧没有送达确认，因此保留到换发或切歌，每次恢复连接都重发（客户端按 shareId 幂等）。 */
   revoked: boolean;
 }
 
@@ -197,10 +197,11 @@ export class StreamShare {
     this.pump(room, state);
   }
 
-  /** 恢复连接：补发离线期间错过的撤销。 */
+  /** 恢复连接：重发可能没送达的撤销。 */
   onMemberOnline(room: Room, uuid: string): void {
     const state = this.states.get(room.roomId);
-    if (state?.holders.get(uuid)?.revoked) this.revoke(room, state, uuid);
+    const held = state?.holders.get(uuid);
+    if (state && held?.revoked) this.sendRevoked(room, state, uuid, held);
   }
 
   /** 成员离房：他提供的直链立即作废，并通知已领取的成员停用。 */
@@ -213,7 +214,7 @@ export class StreamShare {
     this.onMemberOffline(room, uuid);
   }
 
-  /** 房间不再允许共享（转为公开）：丢弃直链并撤销所有持有者；保留的只有待补发的撤销记录。 */
+  /** 房间不再允许共享（转为公开）：丢弃直链并撤销所有持有者；保留的只有撤销记录（不含地址）。 */
   disable(room: Room): void {
     const state = this.states.get(room.roomId);
     if (!state) return;
@@ -292,12 +293,12 @@ export class StreamShare {
 
   private revoke(room: Room, state: ShareState, uuid: string): void {
     const held = state.holders.get(uuid);
-    if (!held) return;
-    if (room.members.get(uuid)?.presence !== 'ONLINE') {
-      held.revoked = true;
-      return;
-    }
-    state.holders.delete(uuid);
+    if (!held || held.revoked) return;
+    held.revoked = true;
+    if (room.members.get(uuid)?.presence === 'ONLINE') this.sendRevoked(room, state, uuid, held);
+  }
+
+  private sendRevoked(room: Room, state: ShareState, uuid: string, held: Holding): void {
     this.opts.send(uuid, S2C.STREAM_SHARE_REVOKED, { roomId: room.roomId, itemId: state.itemId, shareId: held.shareId });
   }
 
