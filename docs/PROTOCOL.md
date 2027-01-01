@@ -178,11 +178,11 @@
 
 | 消息 | 方向 | 负载 | 说明 |
 |---|---|---|---|
-| `STREAM_SHARE_REQUEST` | C2S | `{ roomId?, itemId, staleShareId? }` | 请求者须已对该 `itemId` 上报 `UNAVAILABLE_VIP`（无版权不适用）。ACK 附 `status`：`READY`（已推送）/ `PENDING`（正在询问）/ `NONE`（暂无人可提供，之后有人就绪会补问）。直链失效时带上 `staleShareId` 触发重取。每人每分钟 20 次 |
+| `STREAM_SHARE_REQUEST` | C2S | `{ roomId?, itemId, staleShareId? }` | 请求者须已对该 `itemId` 上报 `UNAVAILABLE_VIP`（无版权不适用）。ACK 附 `status`：`READY`（已推送）/ `PENDING`（正在询问）/ `NONE`（暂无人可提供，之后有人就绪会补问）。直链失效时带上 `staleShareId` 触发重取。等待期间改报其他健康状态或断线即失去资格，需重新请求。限流为令牌桶：每人容量 20，每分钟回满 |
 | `STREAM_SHARE_NEEDED` | S2C | `{ roomId, itemId, refresh }` | 只发给被询问的成员；`refresh: true` 要求绕过本机缓存重新解析。不认识或无法提供时忽略即可 |
-| `STREAM_SHARE_OFFER` | C2S | `{ roomId, itemId, streamUrl, expiresInMs }` | 只接受被询问且以本机权限正常播放的成员；字段必须完全一致，多余字段（含 Cookie、`freeTrialInfo`）一律 `FORBIDDEN_PAYLOAD`。ACK 附 `accepted` |
+| `STREAM_SHARE_OFFER` | C2S | `{ roomId, itemId, streamUrl, expiresInMs }` | 只接受本轮被询问、且最近以本机权限正常播放当前曲目的成员（短暂缓冲不影响；断线恢复后须重新上报 `READY`），无人等待时回 `STALE_STATE`；字段必须完全一致，多余字段（含 Cookie、`freeTrialInfo`）一律 `FORBIDDEN_PAYLOAD`。ACK 附 `accepted` |
 | `STREAM_SHARE_GRANT` | S2C | `{ roomId, itemId, shareId, streamUrl, expiresInMs }` | 只发给请求者；直链不出现在 ACK 中 |
-| `STREAM_SHARE_REVOKED` | S2C | `{ roomId, itemId, shareId }` | 提供者已离房，领取者须立即停用 |
+| `STREAM_SHARE_REVOKED` | S2C | `{ roomId, itemId, shareId }` | 提供者离房或房间转为公开，持有该 `shareId` 的成员须立即停用；离线者在 `ROOM_RESUME` 时补发 |
 
 - **直链约束**：只接受 `https://m<1-4 位数字><0-3 位小写字母>.music.126.net/….mp3`，长度 ≤ 2048；拒绝其他主机（含图片 CDN）、IP、端口、userinfo、fragment、控制字符，以及（含百分号编码后的）`MUSIC_U` / `MUSIC_A` / `__csrf` / `cookie`。网易云接口常返回 `http://`，同一 CDN 路径支持 https，由提供者在本机升级后再发送；服务端不接受 `http:`。
 - **有效期**：`expiresInMs` 为 ≥ 10000 的整数，服务端最多保留 20 分钟。

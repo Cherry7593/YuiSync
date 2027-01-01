@@ -234,7 +234,120 @@ test('切歌、停播、提供者离房、房间回收均清空；暂停与 Seek
   z.rm.leaveRoom(A);
   await sleep(40);
   assert.equal(z.rm.getRoom(z.room.roomId), undefined);
-  assert.equal(z.holds(), false, '房间回收');
+
+  // 直接走释放路径（提供者未离房），证明它自己会清空。
+  const w = setup(t);
+  share(w);
+  w.rm.close();
+  assert.equal(w.holds(), false, '释放房间');
+});
+
+test('等待期间不再缺 VIP 即失去资格：停止询问，迟到的直链不收也不发', (t) => {
+  for (const health of ['UNAVAILABLE_COPYRIGHT', 'ERROR', 'READY', 'BUFFERING'] as const) {
+    const x = setup(t, { members: [B, C] });
+    x.report(A, 'READY');
+    x.need(B);
+    x.report(B, health);
+    assert.throws(() => x.offer(A), code('STALE_STATE'), health);
+    assert.equal(x.holds(), false, health);
+    assert.equal(x.to(B, 'STREAM_SHARE_GRANT').length, 0, health);
+    // 仍有人等待时照常发给他，但不发给已失去资格的人。
+    x.need(B);
+    x.need(C);
+    x.report(B, health);
+    x.offer(A);
+    assert.equal(x.to(C, 'STREAM_SHARE_GRANT').length, 1, health);
+    assert.equal(x.to(B, 'STREAM_SHARE_GRANT').length, 0, health);
+  }
+  const y = setup(t, { members: [B, C] });
+  y.report(A, 'READY');
+  y.need(B);
+  y.rm.leaveRoom(B);
+  assert.throws(() => y.offer(A), code('STALE_STATE'), '最后一名等待者离房');
+});
+
+test('一人刷新后提供者离房：新旧直链的持有者都收到各自编号的撤销，离线者恢复时补发', (t) => {
+  const x = setup(t, { members: [B, C, actor('d')] });
+  const D = actor('d');
+  for (const q of [...x.room.queue]) x.rm.queueRemove(A, { itemId: q.itemId });
+  x.report(A, 'READY');
+  x.need(B);
+  x.need(C);
+  x.need(D);
+  x.offer(A);
+  const old = x.to(B, 'STREAM_SHARE_GRANT')[0].shareId;
+  for (const who of [C, D]) x.report(who, 'READY', { sharedStream: true });
+  x.need(B, { staleShareId: old });
+  x.offer(A);
+  const fresh = x.to(B, 'STREAM_SHARE_GRANT')[1].shareId;
+  assert.notEqual(fresh, old);
+  x.rm.onDisconnect(D.uuid);
+  x.rm.leaveRoom(A);
+  const revoked = (who: typeof A) => x.to(who, 'STREAM_SHARE_REVOKED').map((d) => d.shareId);
+  assert.deepEqual(revoked(B), [fresh]);
+  assert.deepEqual(revoked(C), [old]);
+  assert.deepEqual(revoked(D), []);
+  x.rm.resumeRoom(D, { roomId: x.room.roomId });
+  assert.deepEqual(revoked(D), [old]);
+  x.rm.onDisconnect(D.uuid);
+  x.rm.resumeRoom(D, { roomId: x.room.roomId });
+  assert.deepEqual(revoked(D), [old], '只补发一次');
+});
+
+test('转公开再转回：共享标记不复活，持有者收到撤销', (t) => {
+  const x = setup(t);
+  x.report(A, 'READY');
+  x.need(B);
+  x.offer(A);
+  x.report(B, 'READY', { sharedStream: true });
+  const shared = () => x.room.snapshot(0).members.some((m) => m.sharedStream);
+  assert.equal(shared(), true);
+  x.rm.updateSettings(A, { visibility: 'PUBLIC' });
+  x.rm.updateSettings(A, { visibility: 'FRIENDS' });
+  assert.equal(shared(), false);
+  assert.equal(x.holds(), false);
+  assert.equal(x.to(B, 'STREAM_SHARE_REVOKED').length, 1);
+});
+
+test('提供者断线恢复后须重新上报可播，随后可再次被询问；直链在宽限期内保留', (t) => {
+  const x = setup(t, { members: [B, C] });
+  x.report(A, 'READY');
+  x.need(B);
+  x.rm.onDisconnect(A.uuid);
+  x.rm.resumeRoom(A, { roomId: x.room.roomId });
+  assert.throws(() => x.offer(A), code('PERMISSION_DENIED'), '未重新上报');
+  x.report(A, 'READY');
+  assert.equal(x.to(A, 'STREAM_SHARE_NEEDED').length, 2);
+  x.offer(A);
+  x.report(B, 'READY', { sharedStream: true });
+  x.rm.onDisconnect(A.uuid);
+  assert.equal(x.holds(), true);
+  assert.equal(x.need(C).status, 'READY');
+});
+
+test('真实到期定时器：清空直链，下次询问要求重新解析', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const x = setup(t);
+  x.report(A, 'READY');
+  x.need(B);
+  x.offer(A, { expiresInMs: 15_000 });
+  t.mock.timers.tick(14_999);
+  assert.equal(x.holds(), true);
+  t.mock.timers.tick(1);
+  assert.equal(x.holds(), false);
+  x.need(B);
+  assert.equal(x.to(A, 'STREAM_SHARE_NEEDED').at(-1).refresh, true);
+});
+
+test('开启共享不影响全员不可播自动跳过', (t) => {
+  const x = setup(t);
+  const first = x.item();
+  x.report(A, 'READY');
+  x.need(B);
+  assert.equal(x.item(), first);
+  x.rm.leaveRoom(A);
+  assert.notEqual(x.item(), first, '只剩缺 VIP 的成员');
+  assert.equal(x.holds(), false);
 });
 
 test('失效重取：旧 shareId 触发刷新，别人的旧编号不影响现有直链；到期不再下发', (t) => {
@@ -299,15 +412,23 @@ test('开启后：端到端下发；其他操作仍全量拦截；公开列表�
   const s = await startServer({ allowStreamShare: true, bridgeToken: token, channel: channelConfig() });
   try {
     const { a, b, roomId, itemId, offer } = await friendsRoom(s, ['OnA', 'OnB']);
-    assert.equal((await b.request('STREAM_SHARE_REQUEST', { roomId, itemId })).d.status, 'PENDING');
+    // 原始收帧记录：TestClient.frames 会被 next() 取走，不能用来证明「从未收到」。
+    const raw = { a: [] as string[], b: [] as string[] };
+    a.ws.on('message', (m) => raw.a.push(m.toString()));
+    b.ws.on('message', (m) => raw.b.push(m.toString()));
+    assert.equal((await b.request('STREAM_SHARE_REQUEST', { roomId, itemId }, 'ask-1')).d.status, 'PENDING');
     await a.next('STREAM_SHARE_NEEDED');
     for (const extra of [{ cookie: 'MUSIC_U=1' }, { streamUrl: 'https://evil.example/a.mp3' }]) {
       const err = await a.request('STREAM_SHARE_OFFER', { ...offer, ...extra });
       assert.equal(err.d.code, 'FORBIDDEN_PAYLOAD');
       assert.ok(!JSON.stringify(err).includes('evil.example'));
     }
-    assert.equal((await a.request('STREAM_SHARE_OFFER', offer)).d.accepted, true);
+    assert.equal((await a.request('STREAM_SHARE_OFFER', offer, 'offer-1')).d.accepted, true);
     assert.equal((await b.next('STREAM_SHARE_GRANT')).d.streamUrl, URL_A);
+    // 重放同一 reqId 只得到缓存的 ACK，不会再次下发直链。
+    assert.equal((await a.request('STREAM_SHARE_OFFER', offer, 'offer-1')).d.accepted, true);
+    assert.equal((await b.request('STREAM_SHARE_REQUEST', { roomId, itemId }, 'ask-1')).d.status, 'PENDING');
+    assert.equal(raw.b.filter((f) => f.includes(SIGNATURE)).length, 1);
     await b.request('MEMBER_HEALTH_REPORT', { roomId, itemId, health: 'READY', sharedStream: true });
     await a.next((f) => f.op === 'ROOM_MEMBER_UPDATE' && f.d.member.sharedStream === true);
 
@@ -322,7 +443,11 @@ test('开启后：端到端下发；其他操作仍全量拦截；公开列表�
 
     const headers = { authorization: `Bearer ${token}` };
     for (const path of ['/api/v1/rooms/public', '/api/v1/bridge/status', `/api/v1/bridge/rooms/${roomId}`]) {
-      const text = await (await fetch(s.httpUrl + path, { headers })).text();
+      const res = await fetch(s.httpUrl + path, { headers });
+      const text = await res.text();
+      assert.equal(res.status, 200, path);
+      // 桥接两个接口都应带出当前曲目，证明检查的是真实数据。
+      if (path.includes('bridge')) assert.ok(text.includes('186016'), path);
       assert.ok(!/126\.net|streamShare|sharedStream/.test(text), path);
     }
     const bridged = await fetch(`${s.httpUrl}/api/v1/bridge/channel/control`, {
@@ -330,7 +455,7 @@ test('开启后：端到端下发；其他操作仍全量拦截；公开列表�
       body: JSON.stringify({ action: 'pause', streamUrl: URL_A }),
     });
     assert.equal(bridged.status, 400);
-    assert.ok(!a.frames.some((f) => JSON.stringify(f).includes(SIGNATURE)), '直链只发给请求者');
+    assert.ok(raw.a.length > 0 && !raw.a.some((f) => f.includes(SIGNATURE)), '直链只发给请求者');
 
     const radio = await a.request('ROOM_JOIN', { roomCode: 'SERVER' });
     assert.equal(radio.d.streamShare, false);

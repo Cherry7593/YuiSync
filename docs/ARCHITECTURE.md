@@ -172,5 +172,6 @@ interface RoomMember {
   playbackHealth: 'READY' | 'BUFFERING' | 'UNAVAILABLE_VIP' | 'UNAVAILABLE_COPYRIGHT' | 'ERROR';
   joinedAtMs: number;
   isAdmin?: boolean;              // 官方频道管理员
+  sharedStream?: boolean;         // 正通过同房共享音源播放（默认关闭，见 PROTOCOL §4.8）
 }
 ```

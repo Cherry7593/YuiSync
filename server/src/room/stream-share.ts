@@ -73,8 +73,15 @@ interface Grant {
   url: string;
   expiresAtMs: number;
   providerUuid: string;
-  recipients: Set<string>;
   timer: NodeJS.Timeout;
+}
+
+/** 成员当前持有的直链（只记编号与来源，不含地址）；换发新直链时覆盖，因此撤销不受刷新影响。 */
+interface Holding {
+  shareId: string;
+  providerUuid: string;
+  /** 已作废但持有者当时离线，恢复连接时补发撤销。 */
+  revoked: boolean;
 }
 
 interface ShareState {
@@ -82,7 +89,8 @@ interface ShareState {
   grant: Grant | null;
   /** 当前曲目需要共享音源但还没拿到的成员。 */
   waiters: Set<string>;
-  /** 本轮已请求过的提供者；只接受他们的上报。 */
+  holders: Map<string, Holding>;
+  /** 本轮已询问过的提供者；只接受他们的上报（含超时后迟到的），本轮结束即清空。 */
   asked: Set<string>;
   asking: { uuid: string; timer: NodeJS.Timeout } | null;
   /** 下一次请求要求提供者绕过本机缓存重新解析。 */
@@ -95,6 +103,11 @@ export interface StreamShareOptions {
   /** 定时器回调的异常边界。 */
   safely: (label: string, fn: () => void) => () => void;
   askTimeoutMs?: number | undefined;
+}
+
+/** 唯一的领取资格：在线，且已对该曲目上报缺 VIP（无版权、出错、缓冲或可播都不算）。 */
+function needsShare(m: MemberState, itemId: string | undefined): boolean {
+  return m.presence === 'ONLINE' && m.health === 'UNAVAILABLE_VIP' && itemId !== undefined && m.unavailableItemId === itemId;
 }
 
 export class StreamShare {
@@ -113,18 +126,18 @@ export class StreamShare {
     const itemId = optionalString(p.itemId, 'itemId');
     const staleShareId = optionalString(p.staleShareId, 'staleShareId');
     this.requireShareable(room, itemId);
-    if (member.presence !== 'ONLINE' || member.health !== 'UNAVAILABLE_VIP' || member.unavailableItemId !== itemId) {
+    if (!needsShare(member, itemId)) {
       throw new ProtocolError('STALE_STATE', '当前状态不需要共享音源');
     }
     if (!this.requestLimiter.tryConsume(member.uuid)) throw new ProtocolError('RATE_LIMITED', '请求共享音源过于频繁');
 
     const state = this.stateFor(room, itemId!);
-    if (state.grant && staleShareId === state.grant.shareId) {
-      this.dropGrant(state);
-      state.refresh = true;
+    if (staleShareId !== undefined && state.holders.get(member.uuid)?.shareId === staleShareId) {
+      state.holders.delete(member.uuid);
     }
+    if (state.grant && staleShareId === state.grant.shareId) this.expireGrant(state);
     if (this.liveGrant(state)) {
-      this.deliver(room, state, member.uuid);
+      this.deliver(room, state, member);
       return { status: 'READY' };
     }
     state.waiters.add(member.uuid);
@@ -141,33 +154,30 @@ export class StreamShare {
       throw new ProtocolError('PERMISSION_DENIED', '只有正常播放当前曲目的成员可以共享音源');
     }
     const state = this.states.get(room.roomId);
-    if (!state || state.itemId !== o.itemId || !state.asked.has(member.uuid)) {
+    if (!state || state.itemId !== o.itemId || state.waiters.size === 0 || !state.asked.has(member.uuid)) {
       throw new ProtocolError('STALE_STATE', '当前不需要共享音源');
     }
-    if (this.liveGrant(state)) return { accepted: false };
-    this.stopAsking(state);
     const grant: Grant = {
       shareId: `sh_${randomBytes(9).toString('hex')}`,
       url: o.streamUrl,
       expiresAtMs: this.opts.now() + o.expiresInMs,
       providerUuid: member.uuid,
-      recipients: new Set(),
       timer: setTimeout(this.opts.safely('streamShareExpiry', () => {
-        if (state.grant === grant) state.grant = null;
+        if (state.grant === grant) this.expireGrant(state);
       }), o.expiresInMs),
     };
     state.grant = grant;
     state.refresh = false;
-    for (const uuid of state.waiters) this.deliver(room, state, uuid);
-    state.waiters.clear();
+    for (const uuid of state.waiters) this.deliver(room, state, room.members.get(uuid));
+    this.endRound(state);
     return { accepted: true };
   }
 
-  /** 成员健康状态更新后：新的可播成员可能正好满足等待者。 */
+  /** 成员健康状态更新后：不再缺 VIP 的等待者失去资格；新的可播成员可能正好满足其余等待者。 */
   onHealth(room: Room, member: MemberState): void {
     const state = this.states.get(room.roomId);
     if (!state) return;
-    if (member.readyItemId === state.itemId || member.sharedItemId === state.itemId) state.waiters.delete(member.uuid);
+    if (!needsShare(member, state.itemId)) this.dropWaiter(state, member.uuid);
     this.pump(room, state);
   }
 
@@ -180,26 +190,36 @@ export class StreamShare {
   onMemberOffline(room: Room, uuid: string): void {
     const state = this.states.get(room.roomId);
     if (!state) return;
-    state.waiters.delete(uuid);
-    if (state.asking?.uuid !== uuid) return;
-    this.stopAsking(state);
+    this.dropWaiter(state, uuid);
+    // 恢复后重新上报可播即可再次被询问。
+    state.asked.delete(uuid);
+    if (state.asking?.uuid === uuid) this.stopAsking(state);
     this.pump(room, state);
+  }
+
+  /** 恢复连接：补发离线期间错过的撤销。 */
+  onMemberOnline(room: Room, uuid: string): void {
+    const state = this.states.get(room.roomId);
+    if (state?.holders.get(uuid)?.revoked) this.revoke(room, state, uuid);
   }
 
   /** 成员离房：他提供的直链立即作废，并通知已领取的成员停用。 */
   onMemberGone(room: Room, uuid: string): void {
     const state = this.states.get(room.roomId);
-    const grant = state?.grant;
-    if (state && grant?.providerUuid === uuid) {
-      this.dropGrant(state);
-      for (const to of grant.recipients) {
-        if (room.members.get(to)?.presence !== 'ONLINE') continue;
-        this.opts.send(to, S2C.STREAM_SHARE_REVOKED, { roomId: room.roomId, itemId: state.itemId, shareId: grant.shareId });
-      }
-    } else {
-      grant?.recipients.delete(uuid);
-    }
+    if (!state) return;
+    state.holders.delete(uuid);
+    if (state.grant?.providerUuid === uuid) this.dropGrant(state);
+    for (const [to, h] of state.holders) if (h.providerUuid === uuid) this.revoke(room, state, to);
     this.onMemberOffline(room, uuid);
+  }
+
+  /** 房间不再允许共享（转为公开）：丢弃直链并撤销所有持有者；保留的只有待补发的撤销记录。 */
+  disable(room: Room): void {
+    const state = this.states.get(room.roomId);
+    if (!state) return;
+    this.dropGrant(state);
+    this.endRound(state);
+    for (const to of state.holders.keys()) this.revoke(room, state, to);
   }
 
   clear(roomId: string): void {
@@ -228,7 +248,7 @@ export class StreamShare {
     const existing = this.states.get(room.roomId);
     if (existing?.itemId === itemId) return existing;
     this.clear(room.roomId);
-    const state: ShareState = { itemId, grant: null, waiters: new Set(), asked: new Set(), asking: null, refresh: false };
+    const state: ShareState = { itemId, grant: null, waiters: new Set(), holders: new Map(), asked: new Set(), asking: null, refresh: false };
     this.states.set(room.roomId, state);
     return state;
   }
@@ -252,24 +272,50 @@ export class StreamShare {
   }
 
   private liveGrant(state: ShareState): Grant | null {
-    if (state.grant && state.grant.expiresAtMs - this.opts.now() < MIN_EXPIRES_MS) {
-      this.dropGrant(state);
-      state.refresh = true;
-    }
+    if (state.grant && state.grant.expiresAtMs - this.opts.now() < MIN_EXPIRES_MS) this.expireGrant(state);
     return state.grant;
   }
 
-  private deliver(room: Room, state: ShareState, uuid: string): void {
+  /** 下发前再次核对资格，直链只给此刻仍缺 VIP 的在线成员。 */
+  private deliver(room: Room, state: ShareState, member: MemberState | undefined): void {
     const grant = state.grant;
-    if (!grant || room.members.get(uuid)?.presence !== 'ONLINE') return;
-    grant.recipients.add(uuid);
-    this.opts.send(uuid, S2C.STREAM_SHARE_GRANT, {
+    if (!grant || !member || !needsShare(member, state.itemId)) return;
+    state.holders.set(member.uuid, { shareId: grant.shareId, providerUuid: grant.providerUuid, revoked: false });
+    this.opts.send(member.uuid, S2C.STREAM_SHARE_GRANT, {
       roomId: room.roomId,
       itemId: state.itemId,
       shareId: grant.shareId,
       streamUrl: grant.url,
       expiresInMs: grant.expiresAtMs - this.opts.now(),
     });
+  }
+
+  private revoke(room: Room, state: ShareState, uuid: string): void {
+    const held = state.holders.get(uuid);
+    if (!held) return;
+    if (room.members.get(uuid)?.presence !== 'ONLINE') {
+      held.revoked = true;
+      return;
+    }
+    state.holders.delete(uuid);
+    this.opts.send(uuid, S2C.STREAM_SHARE_REVOKED, { roomId: room.roomId, itemId: state.itemId, shareId: held.shareId });
+  }
+
+  private dropWaiter(state: ShareState, uuid: string): void {
+    if (state.waiters.delete(uuid) && state.waiters.size === 0) this.endRound(state);
+  }
+
+  /** 本轮询问结束（已拿到直链或已无人等待）：此后的上报一律不收。 */
+  private endRound(state: ShareState): void {
+    this.stopAsking(state);
+    state.waiters.clear();
+    state.asked.clear();
+  }
+
+  /** 直链失效（到期或持有者报告不可用）：下次询问要求提供者重新解析。 */
+  private expireGrant(state: ShareState): void {
+    this.dropGrant(state);
+    state.refresh = true;
   }
 
   private dropGrant(state: ShareState): void {

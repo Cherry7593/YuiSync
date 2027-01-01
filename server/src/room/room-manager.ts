@@ -384,8 +384,11 @@ export class RoomManager {
       (name !== undefined && name !== room.name) || (visibility !== undefined && visibility !== room.visibility);
     if (name !== undefined) room.name = name;
     if (visibility !== undefined) room.visibility = visibility;
-    // 转为公开房：先清空直链，再告知成员。
-    if (!room.streamShare) this.streamShare?.clear(room.roomId);
+    // 转为公开房：先清空直链并撤销持有者，再告知成员；共享标记一并清掉，转回后不会复活。
+    if (this.streamShare && !room.streamShare) {
+      this.streamShare.disable(room);
+      for (const m of room.members.values()) m.sharedItemId = undefined;
+    }
     if (perms) room.permissions = { ...room.permissions, ...perms };
     this.broadcast(room, S2C.ROOM_SETTINGS_UPDATED, {
       roomId: room.roomId,
@@ -710,6 +713,9 @@ export class RoomManager {
     if (!room || !member || member.presence === 'RECONNECTING') return;
     member.presence = 'RECONNECTING';
     member.unavailableItemId = undefined;
+    // 恢复后须重新上报才能再提供或标记共享；已发出的直链在宽限期内保留。
+    member.readyItemId = undefined;
+    member.sharedItemId = undefined;
     this.streamShare?.onMemberOffline(room, uuid);
     this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) }, uuid);
     this.emitChange(room, [uuid]);
@@ -813,6 +819,7 @@ export class RoomManager {
       this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) }, uuid);
       this.emitChange(room, [uuid]);
       this.recheckVote(room);
+      this.streamShare?.onMemberOnline(room, uuid);
     }
     return room.snapshot(this.now());
   }
