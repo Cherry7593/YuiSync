@@ -67,7 +67,7 @@ public final class NeteaseMusicSource implements MusicSourceProvider {
         Resolutions res = current;
         CachedUrl c = res.urls.get(id);
         long now = System.currentTimeMillis();
-        if (!refresh && c != null && now - c.atMs() < RESOLVE_TTL_MS) return c;
+        if (!refresh && c != null && now - c.atMs() < RESOLVE_TTL_MS && c.remainingMs() > 0) return c;
         PlayableUrl u;
         try {
             u = client.resolvePlayable(id);
@@ -119,7 +119,7 @@ public final class NeteaseMusicSource implements MusicSourceProvider {
         long remaining = c.remainingMs();
         // 解析期间换了账号：旧账号的地址不外发。
         if (url == null || remaining < MIN_OFFER_MS || current != account) return null;
-        return new ShareableStream(url, remaining);
+        return new ShareableStream(url, remaining, () -> current == account);
     }
 
     public void shutdown() {

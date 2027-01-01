@@ -64,6 +64,11 @@ final class PlaybackCoordinator {
                 : null;
     }
 
+    /** 仅测试用：替换共享流程的时钟。 */
+    StreamShareController share() {
+        return share;
+    }
+
     StreamShareStatus shareStatus() {
         return share == null ? StreamShareStatus.NONE : share.status();
     }
@@ -96,7 +101,9 @@ final class PlaybackCoordinator {
         RoomSnapshot prev = applied;
         applied = s;
         // 直链只属于原房间的原曲目：先清空再对齐，可能仍在用它播放时强制重新加载。
+        String scope = share == null ? null : share.scope();
         boolean revoked = share != null && share.onSnapshot(s);
+        boolean rescoped = share != null && !Objects.equals(scope, share.scope());
         PlaybackTimeline tl = s == null ? null : s.timeline();
         if (tl == null || tl.currentItem() == null || tl.status() == PlaybackStatus.STOPPED) {
             drift.reset();
@@ -113,8 +120,8 @@ final class PlaybackCoordinator {
         } else if (changed) {
             drift.reset();
             align(tl);
-        } else if (!s.local() && (prev.timeline() != tl || prev.streamShare() != s.streamShare())) {
-            // 重连恢复完整快照时即使时间轴没变，也要重新确认当前曲目的健康状态；房间刚变为可共享时同理。
+        } else if (!s.local() && (prev.timeline() != tl || rescoped)) {
+            // 重连恢复完整快照时即使时间轴没变，也要重新确认当前曲目的健康状态；共享是否可用发生变化时同理。
             onEngineState(engine.state(), engine.track());
         }
     }
@@ -199,8 +206,10 @@ final class PlaybackCoordinator {
         boolean vip = error instanceof TrackUnavailableException t && t.reason() == TrackUnavailableException.Reason.VIP;
         // 共享音源播放中途断流：本机仍是缺 VIP，按此上报才能重新领取。
         boolean shareLost = st == PlaybackState.ERROR && error instanceof SharedStreamException;
-        boolean shared = share != null && (st == PlaybackState.PLAYING || st == PlaybackState.PAUSED) && share.onPlaying(track);
+        boolean shared = share != null && (st == PlaybackState.PLAYING || st == PlaybackState.PAUSED)
+                && share.onPlayable(track, st == PlaybackState.PLAYING);
         if (share != null && st == PlaybackState.BUFFERING) share.onBuffering();
+        if (share != null && !vip && (st == PlaybackState.UNAVAILABLE || st == PlaybackState.ERROR)) share.onOtherFailure();
         PlaybackHealth h = switch (st) {
             case BUFFERING -> PlaybackHealth.BUFFERING;
             case PLAYING, PAUSED -> PlaybackHealth.READY;
@@ -262,6 +271,10 @@ final class PlaybackCoordinator {
 
     void onResumeFailed() {
         if (share != null && share.onResumeFailed()) reload();
+    }
+
+    void onRoomConfirmed() {
+        if (share != null) share.onRoomConfirmed();
     }
 
     void onShareNeeded(String itemId, boolean refresh) {

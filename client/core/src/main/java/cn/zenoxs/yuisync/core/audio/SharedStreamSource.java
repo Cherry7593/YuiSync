@@ -31,6 +31,8 @@ public final class SharedStreamSource implements MusicSourceProvider {
     private volatile Active active;
     /** 引擎最近一次打开所用的直链；本机来源打开或未打开时为 null。 */
     private volatile Active playing;
+    /** 与 {@link #grant}、{@link #clear} 同锁：关闭后不会再发布新客户端。 */
+    private boolean closed;
 
     public SharedStreamSource(MusicSourceProvider local) {
         this(local, () -> HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1)
@@ -44,8 +46,8 @@ public final class SharedStreamSource implements MusicSourceProvider {
     }
 
     /** 启用一条共享直链；地址不在白名单或已过期返回 false。 */
-    public boolean grant(TrackRef track, String shareId, String url, long expiresInMs) {
-        if (shareId == null || expiresInMs <= 0 || !SharedStreamUrls.allowed(url)) return false;
+    public synchronized boolean grant(TrackRef track, String shareId, String url, long expiresInMs) {
+        if (closed || shareId == null || expiresInMs <= 0 || !SharedStreamUrls.allowed(url)) return false;
         URI uri;
         try {
             uri = new URI(url);
@@ -67,13 +69,19 @@ public final class SharedStreamSource implements MusicSourceProvider {
     }
 
     /** 立即丢弃直链并中止它的所有请求与读取（不阻塞）。返回 true 表示引擎可能仍在用它播放，调用方须重新加载。 */
-    public boolean clear() {
+    public synchronized boolean clear() {
         Active a = active;
         active = null;
         boolean was = playing != null;
         playing = null;
         if (a != null) a.http().shutdownNow();
         return was;
+    }
+
+    /** 清空并拒绝之后的任何直链。 */
+    public synchronized void close() {
+        closed = true;
+        clear();
     }
 
     /** 当前持有的直链编号，没有则为 null。 */

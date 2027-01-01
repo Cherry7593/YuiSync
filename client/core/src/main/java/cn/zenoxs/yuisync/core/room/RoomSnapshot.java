@@ -39,6 +39,7 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
 
     /** 共享标记只对当前曲目有效：换歌或房间不再支持共享后立即去掉，等成员重新上报。 */
     private static List<RoomMember> withoutShared(List<RoomMember> members) {
+        if (members.stream().noneMatch(RoomMember::sharedStream)) return List.copyOf(members); // 已不可变时不复制
         return members.stream().map(m -> m.sharedStream() ? new RoomMember(m.uuid(), m.username(), m.host(),
                 m.playbackHealth(), m.presence(), m.joinedAtMs(), m.isAdmin(), false) : m).toList();
     }

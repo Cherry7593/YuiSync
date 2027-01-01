@@ -50,6 +50,10 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
         default void resumeFailed() {
         }
 
+        /** 即将发布一份服务端完整快照（建房 / 加入 / 恢复成功）。 */
+        default void roomConfirmed() {
+        }
+
         /** 同步服询问本机能否提供当前曲目的共享音源。 */
         default void streamShareNeeded(String itemId, boolean refresh) {
         }
@@ -464,6 +468,7 @@ public final class OnlineRoomTransport implements RoomTransport, SyncConnection.
             if (s.queueVersion() < cur.queueVersion()) s = s.withQueue(cur.queue(), cur.queueVersion());
         }
         lastHealth = null;
+        events.roomConfirmed();
         publish(s);
         return s;
     }

@@ -56,7 +56,9 @@ class StreamShareFlowTest {
     private final List<Boolean> resolves = new CopyOnWriteArrayList<>();
     private volatile Supplier<CompletableFuture<Boolean>> answer = () -> CompletableFuture.completedFuture(true);
     private volatile boolean localVip;
-    private volatile Callable<ShareableStream> resolver = () -> new ShareableStream(CDN + "mine", 600_000);
+    private volatile IOException localError;
+    private volatile Callable<ShareableStream> resolver = () -> stream("mine", true);
+    private volatile long clockOffsetNanos;
 
     private final ScheduledExecutorService loop = Executors.newSingleThreadScheduledExecutor();
     private TestAudioHttpServer audio;
@@ -65,6 +67,10 @@ class StreamShareFlowTest {
     private AudioEngine engine;
     private PlaybackCoordinator coordinator;
     private long version;
+
+    private static ShareableStream stream(String id, boolean valid) {
+        return new ShareableStream(CDN + id, 600_000, () -> valid);
+    }
 
     private final MusicSourceProvider local = new MusicSourceProvider() {
         private final MemoryPcmSource pcm = MemoryPcmSource.playable();
@@ -76,6 +82,7 @@ class StreamShareFlowTest {
 
         @Override
         public AudioStreamDecoder open(TrackRef track, long startMs) throws IOException, InterruptedException {
+            if (localError != null) throw localError;
             if (track.equals(VIP) && !localVip) throw new TrackUnavailableException(TrackUnavailableException.Reason.VIP, "vip");
             return pcm.open(track, 0);
         }
@@ -120,6 +127,7 @@ class StreamShareFlowTest {
                     default -> throw new UnsupportedOperationException(m.getName());
                 });
         coordinator = new PlaybackCoordinator(engine, source, () -> transport, notices::add, loop);
+        coordinator.share().clock = () -> System.nanoTime() + clockOffsetNanos;
         engine.setListener(new AudioEngine.Listener() {
             @Override
             public void onStateChanged(PlaybackState state, TrackRef track) {
@@ -288,7 +296,7 @@ class StreamShareFlowTest {
         awaitAsks(1);
         on(coordinator::checkDrift);
         assertTrue(notices.isEmpty(), "有权限的成员可能还在缓冲，稍等再提示");
-        Thread.sleep(2_100);
+        clockOffsetNanos = 2_100_000_000L;
         on(coordinator::checkDrift);
         on(coordinator::checkDrift);
         assertEquals(List.of(Messages.UNAVAILABLE_VIP), notices);
@@ -314,7 +322,100 @@ class StreamShareFlowTest {
         assertEquals("sh_1", source.shareId(), "宽限期内继续播放");
         on(coordinator::onResumeFailed);
         assertEquals(null, source.shareId());
-        Await.until("恢复失败后静音", 3000, () -> engine.state() == PlaybackState.UNAVAILABLE);
+        Await.until("恢复失败后静音并用原有文案", 3000, () -> engine.state() == PlaybackState.UNAVAILABLE
+                && notices.contains(Messages.UNAVAILABLE_VIP));
+        // 停用期间：普通增量更新不解除，不再请求，也不采用迟到的直链。
+        play(room("q_2", VIP, "FRIENDS", true));
+        grant("q_2", "sh_2");
+        on(coordinator::checkDrift);
+        assertEquals(null, source.shareId());
+        assertEquals(2, asks.size());
+        // 拿到完整快照后恢复。
+        on(coordinator::onRoomConfirmed);
+        play(room("q_2", VIP, "FRIENDS", true));
+        awaitAsks(3);
+        grant("q_2", "sh_3");
+        awaitShared();
+    }
+
+    @Test
+    void failedResumeAlsoStopsProviding() throws Exception {
+        localVip = true;
+        play(room("q_1", VIP, "FRIENDS", true));
+        Await.until("本机播放", 3000, () -> engine.state() == PlaybackState.PLAYING);
+        on(coordinator::onResumeFailed);
+        on(() -> coordinator.onShareNeeded("q_1", false));
+        on(coordinator::onRoomConfirmed);
+        play(room("q_1", VIP, "FRIENDS", true));
+        on(() -> coordinator.onShareNeeded("q_1", true));
+        Await.until("恢复后应答", 3000, () -> offers.size() == 1);
+        assertEquals(List.of(true), resolves, "停用期间的询问没有触发解析");
+        assertEquals(PlaybackState.PLAYING, engine.state(), "本机播放不受影响");
+    }
+
+    @Test
+    void onlyAudiblePlaybackResetsTheRetryBudget() throws Exception {
+        RoomSnapshot playing = room("q_1", VIP, "FRIENDS", true);
+        PlaybackTimeline t = playing.timeline();
+        play(playing.withTimeline(new PlaybackTimeline(++version, PlaybackStatus.PAUSED, t.currentItem(), 0, 1_000)));
+        for (int i = 1; i <= StreamShareController.MAX_RETRIES + 1; i++) {
+            awaitAsks(i);
+            cdn.broken = u -> false;
+            grant("q_1", "sh_" + i);
+            Await.until("暂停中加载成功", 3000, () -> engine.state() == PlaybackState.PAUSED);
+            on(() -> { });
+            clockOffsetNanos += 120_000_000_000L; // 暂停两分钟
+            cdn.broken = u -> true;
+            long position = 1_000 + i * 1_000;
+            play(playing.withTimeline(new PlaybackTimeline(++version, PlaybackStatus.PAUSED, t.currentItem(), 0, position)));
+        }
+        Await.until("暂停不计入健康播放，照常到达上限", 3000, () -> notices.contains(Messages.STREAM_SHARE_LOST));
+        assertEquals(3, asks.size());
+    }
+
+    @Test
+    void localCopyrightFailureEndsSharingAndShowsItsOwnNotice() throws Exception {
+        cdn.broken = u -> true;
+        play(room("q_1", VIP, "FRIENDS", true));
+        for (int i = 1; i <= 3; i++) {
+            awaitAsks(i);
+            grant("q_1", "sh_" + i);
+        }
+        Await.until("已失效", 3000, () -> coordinator.shareStatus() == StreamShareStatus.FAILED);
+        localError = new TrackUnavailableException("无版权");
+        on(coordinator::retryCurrent);
+        Await.until("无版权提示", 3000, () -> notices.contains(Messages.UNAVAILABLE_COPYRIGHT));
+        assertEquals(StreamShareStatus.NONE, coordinator.shareStatus());
+        cdn.broken = u -> false;
+        grant("q_1", "sh_9");
+        assertEquals(null, source.shareId(), "无版权后不采用迟到的直链");
+        assertEquals(3, asks.size());
+    }
+
+    @Test
+    void closeDuringGrantReleasesTheNewClient() throws Exception {
+        var creating = new java.util.concurrent.CountDownLatch(1);
+        var proceed = new java.util.concurrent.CountDownLatch(1);
+        var created = new java.util.concurrent.atomic.AtomicReference<java.net.http.HttpClient>();
+        SharedStreamSource racing = new SharedStreamSource(local, () -> {
+            creating.countDown();
+            try {
+                proceed.await();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+            created.set(java.net.http.HttpClient.newBuilder().followRedirects(java.net.http.HttpClient.Redirect.NEVER).build());
+            return created.get();
+        });
+        var granting = CompletableFuture.supplyAsync(() -> racing.grant(VIP, "sh_1", CDN + "x", 60_000));
+        assertTrue(creating.await(3, TimeUnit.SECONDS));
+        var closing = CompletableFuture.runAsync(racing::close);
+        proceed.countDown();
+        granting.get(3, TimeUnit.SECONDS);
+        closing.get(3, TimeUnit.SECONDS);
+        assertEquals(null, racing.shareId());
+        assertTrue(created.get().awaitTermination(java.time.Duration.ofSeconds(3)), "新客户端已关闭");
+        assertFalse(racing.grant(VIP, "sh_2", CDN + "x", 60_000), "关闭后不再接受");
     }
 
     @Test
@@ -358,10 +459,23 @@ class StreamShareFlowTest {
             throw new IOException("失败");
         };
         on(() -> coordinator.onShareNeeded("q_1", false));
-        Thread.sleep(150);
-        assertEquals(2, offers.size());
+        Await.until("失败的解析都已执行", 3000, () -> resolves.size() == 4);
+        resolver = () -> stream("old-account", false);
+        on(() -> coordinator.onShareNeeded("q_1", false));
+        Await.until("换账号前的解析已执行", 3000, () -> resolves.size() == 5);
+        awaitNextOffer(3);
         assertTrue(notices.isEmpty() && asks.isEmpty() && cdn.requests.isEmpty());
         assertEquals(PlaybackState.PLAYING, engine.state());
+    }
+
+    /** 解析与发送都是单线程按序执行：再发一次有效询问，它到达时之前的必已处理完。 */
+    private void awaitNextOffer(int expectedTotal) throws Exception {
+        String id = "marker-" + expectedTotal;
+        resolver = () -> stream(id, true);
+        String item = coordinator.share().scope().substring("rm_1/".length());
+        on(() -> coordinator.onShareNeeded(item, false));
+        Await.until("标记应答", 3000, () -> offers.stream().anyMatch(o -> o.url().endsWith(id)));
+        assertEquals(expectedTotal, offers.size());
     }
 
     @Test
@@ -374,19 +488,17 @@ class StreamShareFlowTest {
         on(() -> coordinator.onShareNeeded("q_1", false));
         Await.until("开始解析", 3000, () -> resolves.size() == 1);
         play(room("q_2", VIP, "FRIENDS", true));
-        slow.complete(new ShareableStream(CDN + "mine", 600_000));
-        Thread.sleep(150);
-        assertTrue(offers.isEmpty());
+        slow.complete(stream("mine", true));
+        awaitNextOffer(1);
 
         // 同一首转公开再转回：房间与曲目都没变，旧解析结果同样作废。
         CompletableFuture<ShareableStream> again = new CompletableFuture<>();
         resolver = again::get;
         on(() -> coordinator.onShareNeeded("q_2", false));
-        Await.until("再次解析", 3000, () -> resolves.size() == 2);
+        Await.until("再次解析", 3000, () -> resolves.size() == 3);
         play(room("q_2", VIP, "PUBLIC", true));
         play(room("q_2", VIP, "FRIENDS", true));
-        again.complete(new ShareableStream(CDN + "mine", 600_000));
-        Thread.sleep(150);
-        assertTrue(offers.isEmpty());
+        again.complete(stream("mine", true));
+        awaitNextOffer(2);
     }
 }

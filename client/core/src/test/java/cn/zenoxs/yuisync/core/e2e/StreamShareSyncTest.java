@@ -74,8 +74,9 @@ class StreamShareSyncTest {
     }
 
     /** 日志名用 “/” 分隔，JUL 不视为层级，必须逐个监听。 */
-    private static final List<Logger> LOGGERS = Stream.of("Audio", "HttpSource", "Cache", "Share", "Sync", "Room", "Client")
-            .map(n -> Logger.getLogger("YuiSync/" + n)).toList();
+    private static final List<Logger> LOGGERS = Stream.of("Audio", "HttpSource", "Cache", "Share", "Sync", "Room", "Client",
+            "Netease", "Config", "Favorites", "PersonalFm").map(n -> Logger.getLogger("YuiSync/" + n)).toList();
+    private final Map<Logger, Level> levels = new java.util.HashMap<>();
     private final List<String> logs = new CopyOnWriteArrayList<>();
     private final Handler capture = new Handler() {
         @Override
@@ -104,6 +105,7 @@ class StreamShareSyncTest {
         mock.cdnPrefix = "http://m701.music.126.net/20270101120000/";
         capture.setLevel(Level.ALL);
         for (Logger l : LOGGERS) {
+            levels.put(l, l.getLevel());
             l.setLevel(Level.ALL);
             l.addHandler(capture);
             l.fine("probe " + l.getName());
@@ -115,7 +117,7 @@ class StreamShareSyncTest {
     void tearDown() {
         for (Logger l : LOGGERS) {
             l.removeHandler(capture);
-            l.setLevel(null);
+            l.setLevel(levels.get(l));
         }
         mock.close();
         http.shutdownNow();
@@ -282,7 +284,19 @@ class StreamShareSyncTest {
             assertThrows(TrackUnavailableException.class, () -> b.source().shareable(vip, false));
             mock.expi = 9;
             assertNull(a.source().shareable(vip, true), "快过期的不分享");
+            // 共享刷新得到的短效地址过期后，本机播放必须重新解析而不是继续复用。
+            mock.expi = 1;
+            assertNull(a.source().shareable(vip, true));
+            Thread.sleep(1_100);
             mock.expi = null;
+            int resolved = mock.requestsTo("/api/song/enhance/player/url/v1").size();
+            a.source().open(vip, 0).close();
+            assertEquals(resolved + 1, mock.requestsTo("/api/song/enhance/player/url/v1").size());
+            assertFalse(a.source().knownUnavailable(1002));
+            ShareableStream held = a.source().shareable(vip, false);
+            assertTrue(held.valid().getAsBoolean());
+            a.source().invalidate();
+            assertFalse(held.valid().getAsBoolean(), "解析完成后、发送前换账号也作废");
             mock.cdnPrefix = "http://p1.music.126.net/";
             assertNull(a.source().shareable(vip, true), "不在白名单的地址不分享");
             mock.cdnPrefix = "http://m701.music.126.net/20270101120000/";

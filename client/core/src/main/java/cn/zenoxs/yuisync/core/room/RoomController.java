@@ -132,6 +132,12 @@ public final class RoomController implements AutoCloseable {
             }
 
             @Override
+            public void roomConfirmed() {
+                // 不限当前活动房间：刚进房时仍在本地房间，快照紧随其后。
+                post(coordinator::onRoomConfirmed);
+            }
+
+            @Override
             public void streamShareNeeded(String itemId, boolean refresh) {
                 postIfActive(() -> coordinator.onShareNeeded(itemId, refresh));
             }
