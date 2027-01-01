@@ -293,13 +293,15 @@ test('一人刷新后提供者离房：新旧直链的持有者都收到各自�
   x.rm.onDisconnect(C.uuid);
   x.rm.resumeRoom(C, { roomId: x.room.roomId });
   assert.deepEqual(revoked(C), [old, old]);
+  x.rm.resumeRoom(C, { roomId: x.room.roomId });
+  assert.deepEqual(revoked(C), [old, old, old], '新连接接替旧连接：成员一直 ONLINE 也要重发');
   x.rm.joinRoom(A, { roomId: x.room.roomId });
   x.report(A, 'READY');
   x.need(C);
   x.offer(A);
   x.rm.onDisconnect(C.uuid);
   x.rm.resumeRoom(C, { roomId: x.room.roomId });
-  assert.deepEqual(revoked(C), [old, old], '已换发新直链，不再重发旧撤销');
+  assert.deepEqual(revoked(C), [old, old, old], '已换发新直链，不再重发旧撤销');
 });
 
 test('转公开再转回：共享标记不复活，持有者收到撤销', (t) => {

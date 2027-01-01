@@ -819,8 +819,9 @@ export class RoomManager {
       this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) }, uuid);
       this.emitChange(room, [uuid]);
       this.recheckVote(room);
-      this.streamShare?.onMemberOnline(room, uuid);
     }
+    // 新连接接替旧连接时成员一直是 ONLINE，但旧连接上的撤销可能没送达：每次恢复都重发。
+    this.streamShare?.onMemberResumed(room, uuid);
     return room.snapshot(this.now());
   }
 

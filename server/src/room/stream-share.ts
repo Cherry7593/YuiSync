@@ -198,7 +198,7 @@ export class StreamShare {
   }
 
   /** 恢复连接：重发可能没送达的撤销。 */
-  onMemberOnline(room: Room, uuid: string): void {
+  onMemberResumed(room: Room, uuid: string): void {
     const state = this.states.get(room.roomId);
     const held = state?.holders.get(uuid);
     if (state && held?.revoked) this.sendRevoked(room, state, uuid, held);
