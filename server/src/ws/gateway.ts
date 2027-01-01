@@ -158,8 +158,10 @@ export class WsGateway {
 
     let reply: string;
     try {
-      // 所有操作（含 AUTH / TIME_PING）先整帧扫描禁止内容。
-      const forbidden = findForbiddenContent(env.d);
+      // 所有操作（含 AUTH / TIME_PING）先整帧扫描禁止内容。唯一例外：显式开启共享音源后，已认证成员的
+      // STREAM_SHARE_OFFER 改由 stream-share.ts 按字段白名单严格校验；功能关闭时照常在这里拒收。
+      const shareOffer = env.op === C2S.STREAM_SHARE_OFFER && conn.user !== null && !!this.rooms?.streamShare;
+      const forbidden = shareOffer ? null : findForbiddenContent(env.d);
       if (forbidden) {
         throw new ProtocolError('FORBIDDEN_PAYLOAD', `负载包含禁止内容（凭据/音频直链不得上传）: ${forbidden}`);
       }
@@ -282,6 +284,10 @@ export class WsGateway {
         return ack(rooms.setLoop(user, d));
       case C2S.MEMBER_HEALTH_REPORT:
         return ack(rooms.reportHealth(user, d));
+      case C2S.STREAM_SHARE_REQUEST:
+        return ack(rooms.requestStreamShare(user, d));
+      case C2S.STREAM_SHARE_OFFER:
+        return ack(rooms.offerStreamShare(user, d));
       // ---- 社交 ----
       case C2S.FRIEND_LIST:
         return encode(S2C.FRIEND_LIST, social.friendList(user), reqId);

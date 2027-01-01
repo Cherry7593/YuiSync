@@ -18,6 +18,7 @@ import {
   type TrackRef,
 } from '../protocol.js';
 import type { IdlePlaylist } from './idle-playlist.js';
+import { StreamShare } from './stream-share.js';
 import { DEFAULT_PERMISSIONS, Room, type Actor, type MemberState, type VoteSkipRuntime } from './room.js';
 
 export interface RoomManagerOptions {
@@ -35,6 +36,10 @@ export interface RoomManagerOptions {
   voteSkipRatio?: number;
   /** 投票窗口（默认 30s）。 */
   voteSkipWindowMs?: number;
+  /** 非公开房共享音源；省略 / false 时完全不启用。 */
+  allowStreamShare?: boolean;
+  /** 等待单名成员提供共享音源的时限（测试用）。 */
+  streamShareAskTimeoutMs?: number;
   /** 常驻官方频道；省略表示不启用。 */
   channel?: OfficialChannelOptions;
 }
@@ -124,6 +129,8 @@ export class RoomManager {
   private official: Room | undefined;
   private readonly voteSkipRatio: number;
   private readonly voteSkipWindowMs: number;
+  /** 共享音源状态；功能未开启时为 undefined。 */
+  readonly streamShare: StreamShare | undefined;
 
   constructor(
     private readonly opts: RoomManagerOptions,
@@ -132,6 +139,20 @@ export class RoomManager {
     this.now = opts.now ?? Date.now;
     this.voteSkipRatio = Math.min(1, Math.max(0.1, opts.voteSkipRatio ?? 0.5));
     this.voteSkipWindowMs = Math.max(1, opts.voteSkipWindowMs ?? 30_000);
+    if (opts.allowStreamShare) {
+      this.streamShare = new StreamShare({
+        now: this.now,
+        send: (uuid, op, d) => {
+          try {
+            this.prepareBroadcast(op, d)(uuid);
+          } catch (err) {
+            this.opts.onHookError?.(err, `send:${op}`);
+          }
+        },
+        safely: (label, fn) => this.safely(label, fn),
+        askTimeoutMs: opts.streamShareAskTimeoutMs,
+      });
+    }
     if (opts.channel) this.registerOfficial(opts.channel);
   }
 
@@ -146,6 +167,7 @@ export class RoomManager {
       isOfficial: true,
       adminUuids: ch.adminUuids,
       publicQueueLimit: ch.maxQueuePerMember,
+      allowStreamShare: this.opts.allowStreamShare ?? false,
     });
     this.rooms.set(room.roomId, room);
     this.codes.set(room.roomCode, room.roomId);
@@ -272,6 +294,7 @@ export class RoomManager {
       hostUuid: actor.uuid,
       nowMs,
       publicQueueLimit: this.opts.publicMaxQueuePerMember ?? 0,
+      allowStreamShare: this.opts.allowStreamShare ?? false,
     });
     this.rooms.set(room.roomId, room);
     this.codes.set(room.roomCode, room.roomId);
@@ -361,6 +384,8 @@ export class RoomManager {
       (name !== undefined && name !== room.name) || (visibility !== undefined && visibility !== room.visibility);
     if (name !== undefined) room.name = name;
     if (visibility !== undefined) room.visibility = visibility;
+    // 转为公开房：先清空直链，再告知成员。
+    if (!room.streamShare) this.streamShare?.clear(room.roomId);
     if (perms) room.permissions = { ...room.permissions, ...perms };
     this.broadcast(room, S2C.ROOM_SETTINGS_UPDATED, {
       roomId: room.roomId,
@@ -369,6 +394,7 @@ export class RoomManager {
       permissions: { ...room.permissions },
       // 可见性变化会改变个人待播上限（FRIENDS 不限）。
       maxQueuePerMember: room.maxQueuePerMember,
+      ...room.streamShareView(),
     });
     if (presenceChanged) {
       this.notify('onPresenceAffected', (h) => h.onPresenceAffected([...room.members.keys()]));
@@ -617,15 +643,46 @@ export class RoomManager {
     if (member?.presence !== 'ONLINE' || (itemId !== undefined && itemId !== room.timeline.currentItem?.itemId)) {
       return this.result(room);
     }
+    let sharedChanged = false;
     // 旧客户端没有 itemId：仍展示状态，但不能据此切歌或重置护栏。
     member.unavailableItemId = health === 'UNAVAILABLE_COPYRIGHT' || health === 'UNAVAILABLE_VIP' ? itemId : undefined;
-    if (member.health !== health) {
+    if (itemId && health === 'READY') {
+      // 靠共享音源播放的成员自己拿不到直链，不能当提供者。
+      const shared = room.streamShare && p.sharedStream === true;
+      sharedChanged = (member.sharedItemId === itemId) !== shared;
+      member.sharedItemId = shared ? itemId : undefined;
+      member.readyItemId = shared ? undefined : itemId;
+    } else if (health !== 'BUFFERING') {
+      member.sharedItemId = undefined;
+      member.readyItemId = undefined;
+    }
+    if (member.health !== health || sharedChanged) {
       member.health = health;
       this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) });
     }
     if (itemId && health === 'READY') room.unavailableSkips = 0;
     if (member.unavailableItemId) this.skipIfUnavailable(room);
+    this.streamShare?.onHealth(room, member);
     return this.result(room);
+  }
+
+  /** 请求当前曲目的共享音源；直链经独立推送下发，不在 ACK 里。 */
+  requestStreamShare(actor: Actor, d: unknown): OpResult {
+    const { room, share, member } = this.requireStreamShare(actor);
+    this.requireExpectedRoom(room, isObject(d) ? d : {});
+    return this.result(room, share.request(room, member, d));
+  }
+
+  offerStreamShare(actor: Actor, d: unknown): OpResult {
+    const { room, share, member } = this.requireStreamShare(actor);
+    return this.result(room, share.offer(room, member, d));
+  }
+
+  private requireStreamShare(actor: Actor): { room: Room; share: StreamShare; member: MemberState } {
+    // 功能关闭时与旧版一致：不认识这两个操作。
+    if (!this.streamShare) throw new ProtocolError('UNKNOWN_OP', '未知操作: STREAM_SHARE');
+    const room = this.requireRoom(actor.uuid);
+    return { room, share: this.streamShare, member: room.members.get(actor.uuid)! };
   }
 
   private skipIfUnavailable(room: Room): boolean {
@@ -653,6 +710,7 @@ export class RoomManager {
     if (!room || !member || member.presence === 'RECONNECTING') return;
     member.presence = 'RECONNECTING';
     member.unavailableItemId = undefined;
+    this.streamShare?.onMemberOffline(room, uuid);
     this.broadcast(room, S2C.ROOM_MEMBER_UPDATE, { roomId: room.roomId, member: room.memberView(member) }, uuid);
     this.emitChange(room, [uuid]);
     // 掉线成员不再计入在线人数：撤销其票并重算阈值。
@@ -767,6 +825,7 @@ export class RoomManager {
     if (this.userRoom.get(uuid) === room.roomId) this.userRoom.delete(uuid);
 
     this.broadcast(room, S2C.ROOM_MEMBER_LEAVE, { roomId: room.roomId, uuid, reason });
+    this.streamShare?.onMemberGone(room, uuid);
     // 离开者的票作废，在线人数变少可能使已有票数达标。
     this.recheckVote(room);
     this.skipIfUnavailable(room);
@@ -832,6 +891,7 @@ export class RoomManager {
     room.advanceTimer = undefined;
     room.emptyTimer = undefined;
     this.clearVote(room, false);
+    this.streamShare?.clear(room.roomId);
     for (const m of room.members.values()) {
       if (m.graceTimer) clearTimeout(m.graceTimer);
       m.graceTimer = undefined;
@@ -841,6 +901,7 @@ export class RoomManager {
   private onTimelineChanged(room: Room): void {
     // 任何切歌 / 停播都让针对旧曲目的投票作废。
     this.activeVote(room);
+    this.streamShare?.onTimeline(room);
     this.broadcast(room, S2C.ROOM_TIMELINE_UPDATE, { roomId: room.roomId, timeline: { ...room.timeline } });
     this.scheduleAdvance(room);
     // 只在切歌（当前曲目变化）时通知好友，暂停 / Seek 不推送。

@@ -35,6 +35,9 @@ export const C2S = {
   /** 开关当前曲目的单曲循环。 */
   PLAYBACK_SET_LOOP: 'PLAYBACK_SET_LOOP',
   MEMBER_HEALTH_REPORT: 'MEMBER_HEALTH_REPORT',
+  /** 同房限时共享音源（仅 `YUISYNC_ALLOW_STREAM_SHARE=true`）：无权限成员请求 / 被询问的成员上报。 */
+  STREAM_SHARE_REQUEST: 'STREAM_SHARE_REQUEST',
+  STREAM_SHARE_OFFER: 'STREAM_SHARE_OFFER',
   // ---- 阶段四：社交 ----
   FRIEND_LIST: 'FRIEND_LIST',
   FRIEND_REQUEST_SEND: 'FRIEND_REQUEST_SEND',
@@ -63,6 +66,12 @@ export const S2C = {
   ROOM_QUEUE_UPDATE: 'ROOM_QUEUE_UPDATE',
   /** 投票切歌状态变化：`{ roomId, voteSkip: VoteSkipState | null }`。 */
   ROOM_VOTE_SKIP_UPDATE: 'ROOM_VOTE_SKIP_UPDATE',
+  /** 询问一名正常播放的成员：`{ roomId, itemId, refresh }`。 */
+  STREAM_SHARE_NEEDED: 'STREAM_SHARE_NEEDED',
+  /** 只发给请求者：`{ roomId, itemId, shareId, streamUrl, expiresInMs }`。 */
+  STREAM_SHARE_GRANT: 'STREAM_SHARE_GRANT',
+  /** 提供者已离房：`{ roomId, itemId, shareId }`。 */
+  STREAM_SHARE_REVOKED: 'STREAM_SHARE_REVOKED',
   // ---- 阶段四：社交 ----
   FRIEND_LIST: 'FRIEND_LIST',
   FRIEND_REQUEST_RECEIVED: 'FRIEND_REQUEST_RECEIVED',
@@ -183,6 +192,8 @@ export interface RoomMemberView {
   joinedAtMs: number;
   /** 官方频道管理员（`YUISYNC_ADMIN_UUIDS`）。 */
   isAdmin?: boolean;
+  /** 正通过同房成员共享音源播放当前曲目；仅为真时出现。 */
+  sharedStream?: boolean;
 }
 
 export interface RoomSnapshot {
@@ -202,6 +213,8 @@ export interface RoomSnapshot {
   /** 非豁免成员同时可排队的待播条数上限；0 / 省略表示不限。 */
   maxQueuePerMember?: number;
   voteSkip?: VoteSkipState | null;
+  /** 本房间当前是否支持共享音源；服务端未开启该功能时不下发。 */
+  streamShare?: boolean;
 }
 
 // ---------- 校验 ----------
@@ -237,7 +250,8 @@ const URL_IN_TEXT_RE = /[a-z][a-z0-9+.-]*:\/\/|www\./i;
 
 /**
  * 递归扫描负载，发现凭据或音频直链返回描述字符串，否则返回 null。
- * 服务端绝不接收、存储或转发网易云 Cookie / 音频 CDN 直链（ADR-002）。
+ * 服务端绝不接收、存储或转发网易云 Cookie；音频直链默认同样拒收，唯一例外是显式开启共享后的
+ * `STREAM_SHARE_OFFER`，它不走这里而由 room/stream-share.ts 做更严格的字段级校验（ADR-002）。
  */
 export function findForbiddenContent(value: unknown, path = 'd', depth = 0): string | null {
   if (depth > 8) return `${path}: 嵌套过深`;

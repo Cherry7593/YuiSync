@@ -110,6 +110,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       publicMaxQueuePerMember: config.publicMaxQueuePerMember,
       voteSkipRatio: config.voteSkipRatio,
       voteSkipWindowMs: config.voteSkipWindowMs,
+      allowStreamShare: config.allowStreamShare,
       ...(channel ? { channel } : {}),
     },
     gateway.prepareBroadcast,
@@ -120,6 +121,9 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       { roomId: channel.roomId, roomCode: channel.roomCode, admins: channel.adminUuids.length, idle: idle?.summary().trackCount },
       '官方频道已启用',
     );
+  }
+  if (config.allowStreamShare) {
+    app.log.warn('YUISYNC_ALLOW_STREAM_SHARE=true：非公开房成员可共享当前曲目的限时音频直链，请自行确认合规责任');
   }
   const social = new SocialService({
     store: new SocialStore(db),

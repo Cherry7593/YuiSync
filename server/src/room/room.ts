@@ -31,6 +31,10 @@ export interface MemberState {
   health: PlaybackHealth;
   /** 只有明确绑定当前队列项的健康状态才参与自动切歌。 */
   unavailableItemId?: string;
+  /** 最近一次用本机权限正常播放的队列项；只有他们能提供共享音源。 */
+  readyItemId?: string;
+  /** 正通过共享音源播放的队列项。 */
+  sharedItemId?: string;
   presence: MemberPresence;
   graceTimer?: NodeJS.Timeout;
 }
@@ -59,6 +63,8 @@ export class Room {
   private readonly adminUuids: ReadonlySet<string>;
   /** 房间处于 PUBLIC 时非豁免成员的个人待播上限；0 表示不限。 */
   readonly publicQueueLimit: number;
+  /** 服务端是否开启共享音源；房间是否可用见 {@link streamShare}。 */
+  private readonly allowStreamShare: boolean;
   voteSkip: VoteSkipRuntime | null = null;
   unavailableSkips = 0;
   name: string;
@@ -87,11 +93,13 @@ export class Room {
       isOfficial?: boolean;
       adminUuids?: Iterable<string>;
       publicQueueLimit?: number;
+      allowStreamShare?: boolean;
     },
   ) {
     this.isOfficial = opts.isOfficial ?? false;
     this.adminUuids = new Set(this.isOfficial ? (opts.adminUuids ?? []) : []);
     this.publicQueueLimit = Math.max(0, opts.publicQueueLimit ?? 0);
+    this.allowStreamShare = opts.allowStreamShare ?? false;
     this.name = opts.name;
     this.visibility = opts.visibility;
     this.permissions = { ...opts.permissions };
@@ -135,6 +143,16 @@ export class Room {
   /** 房间层面公示的个人待播上限（FRIENDS 房不限）。 */
   get maxQueuePerMember(): number {
     return this.visibility === 'PUBLIC' ? this.publicQueueLimit : 0;
+  }
+
+  /** 共享音源只对非公开房开放，官方频道一律禁用。 */
+  get streamShare(): boolean {
+    return this.allowStreamShare && !this.isOfficial && this.visibility !== 'PUBLIC';
+  }
+
+  /** 功能未开启时不下发任何字段，帧内容与旧版完全一致。 */
+  streamShareView(): { streamShare?: boolean } {
+    return this.allowStreamShare ? { streamShare: this.streamShare } : {};
   }
 
   /** 某成员实际受到的个人待播上限：房主与官方频道管理员豁免，0 表示不限。 */
@@ -324,6 +342,9 @@ export class Room {
       presence: m.presence,
       joinedAtMs: m.joinedAtMs,
       isAdmin: this.isAdmin(m.uuid),
+      ...(this.streamShare && m.sharedItemId !== undefined && m.sharedItemId === this.timeline.currentItem?.itemId
+        ? { sharedStream: true }
+        : {}),
     };
   }
 
@@ -349,6 +370,7 @@ export class Room {
       isOfficial: this.isOfficial,
       maxQueuePerMember: this.maxQueuePerMember,
       voteSkip: this.voteSkipView(nowMs),
+      ...this.streamShareView(),
     };
   }
 }

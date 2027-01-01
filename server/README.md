@@ -1,7 +1,7 @@
 # YuiSync 同步服务端（阶段三原型 + 阶段四社交）
 
 Node.js 24 + TypeScript（strict）+ Fastify + `ws` + SQLite（Node 内置 `node:sqlite`，WAL）。
-只同步 `trackId`、展示元数据与权威时间轴；**不接收、不存储、不转发任何网易云 Cookie 或音频直链**（ADR-002）。
+只同步 `trackId`、展示元数据与权威时间轴；**默认不接收、不存储、不转发任何网易云 Cookie 或音频直链**（ADR-002；直链仅有一项默认关闭的例外，见下文「同房共享音源」，Cookie 没有例外）。
 
 协议设计以仓库根 `docs/PROTOCOL.md` 为准，本文件只记录原型的实现细节与补充约定。
 
@@ -70,6 +70,7 @@ compose 默认只把端口发布到本机回环；公网部署请在前面放 HT
 - **建房升级**：`ROOM_CREATE { name?, visibility?: FRIENDS|PUBLIC, permissions?, initial?: { currentTrack, positionMs, status: PLAYING|PAUSED, queue: TrackRef[], singleLoop?: boolean } }`。
 - **成员在线态**：`RoomMember` 额外带 `presence: ONLINE | RECONNECTING`。断线后 30s 宽限内保留占位且不换房主；超时移除（`ROOM_MEMBER_LEAVE.reason = TIMEOUT`），房主按「在线成员中最早加入者」顺位转移（`ROOM_HOST_CHANGED`）。房间无成员后 60s 回收，期间凭房间码回来可接管。
 - **禁止负载**：所有操作（含 `AUTH` / `TIME_PING`）先整帧扫描，任意层级出现 `cookie` / `MUSIC_U` / `url` / `streamUrl` 等字段，或值中出现 `MUSIC_U=`、音频文件直链，以 `FORBIDDEN_PAYLOAD` 拒绝；房间名、歌名、歌手名在去除控制字符后不允许包含任何链接；`TrackRef` 白名单重建，未知字段丢弃，`coverUrl` 仅允许 https 图片地址。
+- **同房共享音源**：`YUISYNC_ALLOW_STREAM_SHARE` 默认 `false`。设为 `true` 后，非公开房内可播放当前网易云曲目的成员可向缺 VIP 的同房成员提供限时直链（`src/room/stream-share.ts`，仅存内存，不写日志）；公开房与官方频道始终禁用。启用可能违反网易云服务条款，由服主自行承担，边界见 ADR-002，消息见 `docs/PROTOCOL.md` §4.8。
 - **连接顶替**：被新连接顶替的旧连接在关闭握手期间发来的帧一律丢弃。
 
 ## 公共频道 / 兜底电台 / 公共秩序
