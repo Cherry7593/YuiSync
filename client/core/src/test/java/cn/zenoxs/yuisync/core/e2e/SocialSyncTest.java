@@ -148,6 +148,10 @@ class SocialSyncTest {
             assertEquals(room.roomId(), invite.roomId());
             assertEquals("Bob", invite.fromName());
             assertEquals(1, c.social().pendingInvites().size());
+            InviteResult renewed = b.social().inviteToRoom("Carol").get(5, TimeUnit.SECONDS);
+            Await.until("续期邀请替换旧邀请", 5000, () -> c.social().pendingInvites().stream()
+                    .anyMatch(i -> i.inviteId().equals(renewed.inviteId())));
+            assertEquals(1, c.social().pendingInvites().size());
             Lobby lobby = c.social().lobby().get(5, TimeUnit.SECONDS);
             assertTrue(lobby.invites().stream().anyMatch(i -> i.roomId().equals(room.roomId())), "大厅快照里也能看到邀请");
 

@@ -55,7 +55,7 @@ async function mockNetease(t: TestContext) {
     const ids = JSON.parse(url.searchParams.get('ids')!) as number[];
     batches.push(ids);
     assert.deepEqual(JSON.parse(url.searchParams.get('c')!), ids.map((id) => ({ id })));
-    send({
+    return send({
       privileges: ids.map((id) => ({ id, st: id === 2 ? -200 : 0 })),
       songs: ids.filter((id) => id !== 4).reverse().map((id) => ({
         id, name: `曲目 ${id}`, dt: id === 5 ? -1 : 180000, ar: [{ name: '甲' }, { name: '乙' }],

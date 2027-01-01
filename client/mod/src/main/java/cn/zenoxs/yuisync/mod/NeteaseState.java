@@ -4,14 +4,12 @@ import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.netease.NeteaseAccount;
 import cn.zenoxs.yuisync.core.netease.NeteaseClient;
 import cn.zenoxs.yuisync.core.netease.NeteaseMusicSource;
-import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.netease.NeteasePlaylist;
 import cn.zenoxs.yuisync.core.netease.NeteaseTrack;
 import cn.zenoxs.yuisync.core.netease.PersonalFmController;
 import cn.zenoxs.yuisync.core.netease.QrLogin;
 import cn.zenoxs.yuisync.core.netease.QrLoginFlow;
 import cn.zenoxs.yuisync.core.netease.QrStatus;
-import cn.zenoxs.yuisync.core.room.BatchAddResult;
 import cn.zenoxs.yuisync.core.room.RoomSnapshot;
 import cn.zenoxs.yuisync.core.sync.SyncException;
 import cn.zenoxs.yuisync.core.ui.ArgbImage;
@@ -61,17 +59,8 @@ public final class NeteaseState {
         this.client = client;
         this.source = source;
         this.background = background;
-        this.fm = new PersonalFmController(PersonalFmController.of(client), new PersonalFmController.RoomOps() {
-            @Override
-            public CompletableFuture<BatchAddResult> addTracks(String roomId, List<TrackRef> tracks) {
-                return session.client().rooms().refillQueue(tracks, roomId);
-            }
-
-            @Override
-            public CompletableFuture<Void> skip(String roomId, long expectedStateVersion) {
-                return session.client().skip(roomId, expectedStateVersion);
-            }
-        }, background, session::notice, System::currentTimeMillis);
+        this.fm = new PersonalFmController(PersonalFmController.of(client),
+                PersonalFmController.RoomOps.forRooms(session.client().rooms()), background, session::notice, System::currentTimeMillis);
     }
 
     // ======================= 账号 =======================

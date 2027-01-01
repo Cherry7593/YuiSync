@@ -45,4 +45,10 @@ public final class CompositeMusicSource implements MusicSourceProvider {
         MusicSourceProvider p = find(track);
         if (p != null) p.prefetch(track);
     }
+
+    @Override
+    public ShareableStream shareable(TrackRef track, boolean refresh) throws IOException, InterruptedException {
+        MusicSourceProvider p = find(track);
+        return p == null ? null : p.shareable(track, refresh);
+    }
 }

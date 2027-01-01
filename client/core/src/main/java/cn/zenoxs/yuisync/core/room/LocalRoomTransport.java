@@ -35,6 +35,8 @@ public final class LocalRoomTransport implements RoomTransport {
     private final String selfName;
     private final List<QueueItem> queue = new ArrayList<>();
     private long queueVersion;
+    /** 本地时间轴版本单调递增，重置或降级时用首个版本作为新一代房间的下界。 */
+    private long lifecycleStartVersion;
     private PlaybackTimeline timeline;
     private long itemSeq;
     private ScheduledFuture<?> advanceTimer;
@@ -152,17 +154,13 @@ public final class LocalRoomTransport implements RoomTransport {
         } else {
             setTimeline(PlaybackStatus.STOPPED, null, 0);
         }
+        lifecycleStartVersion = timeline.stateVersion();
         publish();
     }
 
     /** 导出当前状态，供升级为在线房间。没有曲目时返回 null。 */
     public synchronized InitialState exportInitial() {
-        if (timeline.currentItem() == null && queue.isEmpty()) return null;
-        List<TrackRef> q = queue.stream().map(QueueItem::track).toList();
-        TrackRef cur = timeline.currentItem() == null ? null : timeline.currentItem().track();
-        return new InitialState(cur, (long) timeline.positionAt(time.nowMs()),
-                timeline.status() == PlaybackStatus.PAUSED ? PlaybackStatus.PAUSED : PlaybackStatus.PLAYING, q,
-                timeline.singleLoop());
+        return InitialState.from(snapshot, serverNowMs());
     }
 
     /** 清空为闲置私人房间（不推送）。 */
@@ -171,6 +169,7 @@ public final class LocalRoomTransport implements RoomTransport {
         queue.clear();
         queueVersion++;
         setTimeline(PlaybackStatus.STOPPED, null, 0);
+        lifecycleStartVersion = timeline.stateVersion();
         snapshot = build();
     }
 
@@ -196,7 +195,9 @@ public final class LocalRoomTransport implements RoomTransport {
     @Override
     public synchronized CompletableFuture<Void> leave() {
         reset();
-        publish();
+        // roomId 始终是 local，先用离房信号使旧的私人漫游绑定失效。
+        sink.accept(null);
+        sink.accept(snapshot);
         return done(null);
     }
 
@@ -209,6 +210,14 @@ public final class LocalRoomTransport implements RoomTransport {
         if (timeline.currentItem() == null) advance();
         publish();
         return done(null);
+    }
+
+    /** 校验与入队共用 leave/reset 的锁；同一代内的正常切歌、暂停不会使补歌失效。 */
+    synchronized CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, RoomSnapshot origin) {
+        if (origin.timeline().stateVersion() < lifecycleStartVersion) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "私人房间已变化，未加入歌曲"));
+        }
+        return queueAddBatch(tracks, origin.roomId(), true);
     }
 
     @Override

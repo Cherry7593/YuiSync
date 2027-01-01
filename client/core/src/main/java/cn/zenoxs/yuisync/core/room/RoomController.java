@@ -4,8 +4,6 @@ import cn.zenoxs.yuisync.core.Messages;
 import cn.zenoxs.yuisync.core.audio.AudioEngine;
 import cn.zenoxs.yuisync.core.audio.MusicSourceProvider;
 import cn.zenoxs.yuisync.core.audio.PlaybackState;
-import cn.zenoxs.yuisync.core.model.PlaybackStatus;
-import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.RoomPermissions;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.sync.SyncException;
@@ -20,6 +18,7 @@ import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
@@ -42,8 +41,10 @@ public final class RoomController implements AutoCloseable {
     private final List<Consumer<RoomSnapshot>> snapshotListeners = new CopyOnWriteArrayList<>();
     private volatile OnlineRoomTransport online;
     private volatile RoomTransport active;
-    /** ROOM_JOIN 已发送、尚未切换快照时，离开也必须排在同一连接的入房请求之后。 */
-    private final AtomicReference<CompletableFuture<RoomSnapshot>> joiningById = new AtomicReference<>();
+    /** 以首次请求的引用标识整次入房意图（含兼容回退），直至房间线程应用快照。 */
+    private final AtomicReference<CompletableFuture<RoomSnapshot>> joining = new AtomicReference<>();
+    /** 私人房间发起入房后立即离开：本地已重置，只等同一连接撤销可能成功的入房。 */
+    private CompletableFuture<Void> withdrawing;
     private volatile boolean connected;
     private ScheduledFuture<?> fallbackTimer;
 
@@ -56,9 +57,10 @@ public final class RoomController implements AutoCloseable {
             return t;
         });
         this.loop.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
+        this.loop.setRemoveOnCancelPolicy(true);
         this.local = new LocalRoomTransport(time, loop, selfName);
         this.active = local;
-        this.coordinator = new PlaybackCoordinator(engine, source, () -> active, notices);
+        this.coordinator = new PlaybackCoordinator(engine, source, () -> active, notices, this::post);
         this.snapshot.set(local.snapshot());
         local.setSink(s -> post(() -> onTransportSnapshot(local, s)));
         engine.setListener(new AudioEngine.Listener() {
@@ -77,10 +79,11 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** @param notify 是否提示「已离开房间」（客户端关闭时不提示） */
-    public void detachOnline(boolean notify) {
+    public synchronized void detachOnline(boolean notify) {
         OnlineRoomTransport t = online;
         online = null;
-        joiningById.set(null);
+        joining.set(null);
+        withdrawing = null;
         if (t == null) return;
         t.setSink(s -> {
         });
@@ -91,7 +94,7 @@ public final class RoomController implements AutoCloseable {
                 fallbackTimer.cancel(false);
                 fallbackTimer = null;
             }
-            if (active == t) fallbackToLocal(t.snapshot(), notify ? Messages.LEFT_ROOM : null);
+            if (active == t) fallbackToLocal(t, t.snapshot(), notify ? Messages.LEFT_ROOM : null);
         });
     }
 
@@ -101,7 +104,7 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** 绑定在线适配层（连接同步服后调用一次）。 */
-    public void attachOnline(OnlineRoomTransport t) {
+    public synchronized void attachOnline(OnlineRoomTransport t) {
         this.online = t;
         t.setSink(s -> post(() -> onTransportSnapshot(t, s)));
         t.setEvents(new OnlineRoomTransport.Events() {
@@ -114,13 +117,45 @@ public final class RoomController implements AutoCloseable {
             public void roomLost(RoomSnapshot last, String reason) {
                 post(() -> {
                     if (active != t) return;
-                    fallbackToLocal(last, Messages.OFFLINE_FALLBACK);
+                    fallbackToLocal(t, last, Messages.OFFLINE_FALLBACK);
                 });
             }
 
             @Override
             public void connectionChanged(boolean isConnected) {
                 post(() -> onConnectionChanged(t, isConnected));
+            }
+
+            @Override
+            public void resumeFailed() {
+                postIfActive(coordinator::onResumeFailed);
+            }
+
+            @Override
+            public void roomConfirmed() {
+                // 不限当前活动房间：刚进房时仍在本地房间，快照紧随其后。
+                post(coordinator::onRoomConfirmed);
+            }
+
+            @Override
+            public void streamShareNeeded(String itemId, boolean refresh) {
+                postIfActive(() -> coordinator.onShareNeeded(itemId, refresh));
+            }
+
+            @Override
+            public void streamShareGranted(String itemId, String shareId, String url, long expiresInMs) {
+                postIfActive(() -> coordinator.onShareGranted(itemId, shareId, url, expiresInMs));
+            }
+
+            @Override
+            public void streamShareRevoked(String shareId) {
+                postIfActive(() -> coordinator.onShareRevoked(shareId));
+            }
+
+            private void postIfActive(Runnable r) {
+                post(() -> {
+                    if (active == t) r.run();
+                });
             }
         });
     }
@@ -145,22 +180,26 @@ public final class RoomController implements AutoCloseable {
         if (from != active) {
             // 断线降级 / 切换同步服后，若服务端仍在宽限期内并成功 ROOM_RESUME，跟随回到该在线房间，
             // 避免出现「服务端在房、客户端却显示私人房间」的幽灵成员。
-            if (s != null && from == online && active == local && from instanceof OnlineRoomTransport t) switchToOnline(t);
+            if (s != null && from == online && active == local && from instanceof OnlineRoomTransport t) switchToOnline(t, s);
             return;
         }
-        RoomSnapshot effective = s != null ? s : (from == local ? local.snapshot() : null);
-        if (effective == null) {
-            // 主动离开在线房间：回到闲置私人房间。
-            active = local;
-            local.reset();
-            effective = local.snapshot();
+        if (s == null) {
+            if (from != local) {
+                local.reset();
+                active = local;
+            }
+            for (Consumer<RoomSnapshot> l : snapshotListeners) guard(() -> l.accept(null));
+            if (from == local) return; // 私人房间已经重置，紧随其后的空闲快照按原顺序处理。
+            s = local.snapshot();
         }
-        setSnapshot(effective);
-        coordinator.apply(effective);
+        setSnapshot(s);
+        coordinator.apply(s);
     }
 
     private void onConnectionChanged(OnlineRoomTransport t, boolean isConnected) {
+        if (online != t) return;
         connected = isConnected;
+        if (!isConnected) coordinator.onDisconnected();
         if (fallbackTimer != null) {
             fallbackTimer.cancel(false);
             fallbackTimer = null;
@@ -168,20 +207,19 @@ public final class RoomController implements AutoCloseable {
         if (!isConnected && active == t && t.snapshot() != null) {
             fallbackTimer = loop.schedule(() -> guard(() -> {
                 if (active == t && !connected) {
-                    fallbackToLocal(t.snapshot(), Messages.OFFLINE_FALLBACK);
+                    fallbackToLocal(t, t.snapshot(), Messages.OFFLINE_FALLBACK);
                 }
             }), OFFLINE_FALLBACK_MS, TimeUnit.MILLISECONDS);
         }
     }
 
     /** 降级到本地私人房间，保留当前曲目、进度、队列与单曲循环。 */
-    private void fallbackToLocal(RoomSnapshot last, String message) {
+    private void fallbackToLocal(OnlineRoomTransport source, RoomSnapshot last, String message) {
+        // 异步降级时 online 可能已清空或指向另一台同步服，必须使用快照所属连接的时钟。
+        RoomTransport.InitialState initial = RoomTransport.InitialState.from(last, source.serverNowMs());
         active = local;
-        if (last != null && last.timeline().currentItem() != null && last.timeline().status() != PlaybackStatus.STOPPED) {
-            double pos = last.timeline().positionAt(online != null ? online.serverNowMs() : 0);
-            local.seed(new RoomTransport.InitialState(last.timeline().currentItem().track(), (long) pos,
-                    last.timeline().status(), last.queue().stream().map(QueueItem::track).toList(),
-                    last.timeline().singleLoop()));
+        if (initial != null) {
+            local.seed(initial);
         } else {
             local.reset();
             RoomSnapshot s = local.snapshot();
@@ -228,6 +266,11 @@ public final class RoomController implements AutoCloseable {
         return coordinator.expectedMs();
     }
 
+    /** 当前曲目在本机的共享音源状态。 */
+    public StreamShareStatus streamShareStatus() {
+        return coordinator.shareStatus();
+    }
+
     public long softResyncs() {
         return coordinator.softResyncs();
     }
@@ -238,25 +281,35 @@ public final class RoomController implements AutoCloseable {
 
     // ======================= 操作 =======================
 
-    private OnlineRoomTransport requireOnline() {
-        OnlineRoomTransport t = online;
-        if (t == null) throw new SyncException("OFFLINE", "请先用 /yuisync connect 连接同步服");
-        return t;
+    private CompletableFuture<RoomSnapshot> enterOnline(
+            Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> request) {
+        return enterOnline(request, null);
     }
 
-    private <T> CompletableFuture<T> onLoop(CompletableFuture<T> f, Runnable afterSuccess) {
-        CompletableFuture<T> out = new CompletableFuture<>();
-        f.whenComplete((v, e) -> {
-            if (e != null) {
-                out.completeExceptionally(e);
-                return;
+    private synchronized CompletableFuture<RoomSnapshot> enterOnline(
+            Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> request,
+            Function<OnlineRoomTransport, CompletableFuture<RoomSnapshot>> fallback) {
+        OnlineRoomTransport t = online;
+        if (t == null) return CompletableFuture.failedFuture(new SyncException("OFFLINE", "请先用 /yuisync connect 连接同步服"));
+        var first = request.apply(t);
+        joining.set(first);
+        var entry = fallback == null ? first : first.exceptionallyCompose(e -> {
+            if (!SyncException.hasCode(e, "ROOM_NOT_FOUND")) return CompletableFuture.failedFuture(e);
+            // 与离房、切服和新入房共用入队锁；绝不拿新连接重试旧服务器的 ID 或房间码。
+            synchronized (this) {
+                if (online != t || joining.get() != first) {
+                    return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "入房请求已失效"));
+                }
+                return fallback.apply(t);
             }
-            post(() -> {
-                afterSuccess.run();
-                out.complete(v);
-            });
         });
-        return out;
+        var result = entry.thenApplyAsync(room -> {
+            if (online != t) throw new SyncException("STALE_STATE", "同步服已变化");
+            // 完整快照已由 sink 排在此回调之前，不能在此重放已撤销的入房。
+            return room;
+        }, loop);
+        result.whenComplete((s, e) -> joining.compareAndSet(first, null));
+        return result;
     }
 
     /** 创建在线房间（服务端默认 FRIENDS 可见性）。 */
@@ -270,67 +323,57 @@ public final class RoomController implements AutoCloseable {
      * @param visibility {@code FRIENDS} / {@code PUBLIC}，null 用服务端默认（FRIENDS）
      */
     public CompletableFuture<RoomSnapshot> createRoom(String name, String visibility) {
-        OnlineRoomTransport t;
-        try {
-            t = requireOnline();
-        } catch (SyncException e) {
-            return CompletableFuture.failedFuture(e);
-        }
-        RoomTransport.InitialState init = active == local ? local.exportInitial() : null;
-        return onLoop(t.create(name, visibility, init), () -> switchToOnline(t));
+        return enterOnline(t -> t.create(name, visibility, active == local ? local.exportInitial() : null));
     }
 
     public CompletableFuture<RoomSnapshot> joinRoom(String code) {
-        OnlineRoomTransport t;
-        try {
-            t = requireOnline();
-        } catch (SyncException e) {
-            return CompletableFuture.failedFuture(e);
-        }
-        return onLoop(t.join(code), () -> switchToOnline(t));
+        return enterOnline(t -> t.join(code));
     }
 
     /** 按 roomId 加入（接受房间邀请）。 */
     public CompletableFuture<RoomSnapshot> joinRoomById(String roomId) {
-        OnlineRoomTransport t;
-        try {
-            t = requireOnline();
-        } catch (SyncException e) {
-            return CompletableFuture.failedFuture(e);
-        }
-        CompletableFuture<RoomSnapshot> joining = onLoop(t.joinById(roomId), () -> switchToOnline(t));
-        joiningById.set(joining);
-        joining.whenComplete((s, e) -> joiningById.compareAndSet(joining, null));
-        return joining;
+        return enterOnline(t -> t.joinById(roomId));
     }
 
-    private void switchToOnline(OnlineRoomTransport t) {
-        if (online != t) return; // 已切服：忽略旧连接迟到的入房回调。
+    public CompletableFuture<RoomSnapshot> joinRoomWithFallback(String roomId, String roomCode, boolean codeFirst) {
+        return codeFirst ? enterOnline(t -> t.join(roomCode), t -> t.joinById(roomId))
+                : enterOnline(t -> t.joinById(roomId), t -> t.join(roomCode));
+    }
+
+    private void switchToOnline(OnlineRoomTransport t, RoomSnapshot s) {
+        synchronized (this) {
+            if (online != t || withdrawing != null) return;
+            active = t;
+            local.reset();
+        }
         if (fallbackTimer != null) {
             fallbackTimer.cancel(false);
             fallbackTimer = null;
         }
-        active = t;
-        local.reset();
-        RoomSnapshot s = t.snapshot();
-        if (s != null) {
-            setSnapshot(s);
-            coordinator.apply(s);
-        }
+        setSnapshot(s);
+        coordinator.apply(s);
     }
 
-    public CompletableFuture<Void> leaveRoom() {
-        OnlineRoomTransport target = online;
-        RoomTransport t = target != null && joiningById.get() != null ? target : active;
-        return onLoop(t.leave(), () -> {
-            active = local;
-            local.reset();
-            // 主动离开：先通知监听方「已离开」（私人房间离开前后 roomId 都是 local，靠这个信号失效绑定）。
-            for (Consumer<RoomSnapshot> l : snapshotListeners) guard(() -> l.accept(null));
-            RoomSnapshot s = local.snapshot();
-            setSnapshot(s);
-            coordinator.apply(s);
-        });
+    public synchronized CompletableFuture<Void> leaveRoom() {
+        var target = online;
+        boolean pending = joining.getAndSet(null) != null;
+        if (active == local && pending && target != null) {
+            // 立即离开当前私人房间。即便入房失败、在线端仅回 NOT_IN_ROOM，也有且只有一次离房边界。
+            local.leave();
+            var sent = target.leave();
+            withdrawing = sent;
+            return sent.whenCompleteAsync((v, error) -> {
+                synchronized (this) {
+                    if (withdrawing != sent) return;
+                    withdrawing = null;
+                }
+                // 离房本身失败时，若服务端实际已接纳入房，重新跟随权威状态。
+                RoomSnapshot room = target.snapshot();
+                if (error != null && room != null) switchToOnline(target, room);
+            }, loop).copy();
+        }
+        // sink 在 leave 完成前入队；这里只等待事件循环追上，不能再次清空其后已经点入的歌。
+        return active.leave().thenApplyAsync(v -> v, loop);
     }
 
     /** 房主修改在线房间设置（本地私人房间不支持）。null 项不改。 */
@@ -356,8 +399,12 @@ public final class RoomController implements AutoCloseable {
     }
 
     /** 私人漫游自动续歌，不重置连续不可播护栏。 */
-    public CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, String expectedRoomId) {
-        return active.queueAddBatch(tracks, expectedRoomId, true);
+    public CompletableFuture<BatchAddResult> refillQueue(List<TrackRef> tracks, RoomSnapshot origin) {
+        RoomTransport target = active;
+        if (origin.local() != (target == local)) {
+            return CompletableFuture.failedFuture(new SyncException("STALE_STATE", "房间已变化，未加入歌曲"));
+        }
+        return target == local ? local.refillQueue(tracks, origin) : target.queueAddBatch(tracks, origin.roomId(), true);
     }
 
     public CompletableFuture<Void> queueRemove(String itemId) {
@@ -402,6 +449,7 @@ public final class RoomController implements AutoCloseable {
 
     @Override
     public void close() {
-        loop.shutdownNow();
+        loop.shutdown();
+        coordinator.close();
     }
 }

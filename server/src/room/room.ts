@@ -28,11 +28,13 @@ export interface MemberState {
   uuid: string;
   username: string;
   joinedAtMs: number;
-  /** 全局单调加入序号，同毫秒加入时保证顺位确定。 */
-  joinSeq: number;
   health: PlaybackHealth;
   /** 只有明确绑定当前队列项的健康状态才参与自动切歌。 */
   unavailableItemId?: string;
+  /** 最近一次用本机权限正常播放的队列项；只有他们能提供共享音源。 */
+  readyItemId?: string;
+  /** 正通过共享音源播放的队列项。 */
+  sharedItemId?: string;
   presence: MemberPresence;
   graceTimer?: NodeJS.Timeout;
 }
@@ -61,6 +63,8 @@ export class Room {
   private readonly adminUuids: ReadonlySet<string>;
   /** 房间处于 PUBLIC 时非豁免成员的个人待播上限；0 表示不限。 */
   readonly publicQueueLimit: number;
+  /** 服务端是否开启共享音源；房间是否可用见 {@link streamShare}。 */
+  private readonly allowStreamShare: boolean;
   voteSkip: VoteSkipRuntime | null = null;
   unavailableSkips = 0;
   name: string;
@@ -89,11 +93,13 @@ export class Room {
       isOfficial?: boolean;
       adminUuids?: Iterable<string>;
       publicQueueLimit?: number;
+      allowStreamShare?: boolean;
     },
   ) {
     this.isOfficial = opts.isOfficial ?? false;
     this.adminUuids = new Set(this.isOfficial ? (opts.adminUuids ?? []) : []);
     this.publicQueueLimit = Math.max(0, opts.publicQueueLimit ?? 0);
+    this.allowStreamShare = opts.allowStreamShare ?? false;
     this.name = opts.name;
     this.visibility = opts.visibility;
     this.permissions = { ...opts.permissions };
@@ -125,14 +131,13 @@ export class Room {
     return this.isHost(uuid) || this.permissions.membersCanControl;
   }
 
-  /** 单曲循环与置顶：仅房主 / 官方频道管理员，不随 `membersCanControl` 开放。 */
-  canLoopAndPin(uuid: string): boolean {
+  /** 房主 / 官方频道管理员。单曲循环、置顶和个人额度豁免不随 membersCanControl 开放。 */
+  canManage(uuid: string): boolean {
     return this.isOfficial ? this.isAdmin(uuid) : this.isHost(uuid);
   }
 
   canAddQueue(uuid: string): boolean {
-    if (this.isOfficial) return this.isAdmin(uuid) || this.permissions.membersCanAddQueue;
-    return this.isHost(uuid) || this.permissions.membersCanAddQueue;
+    return this.canManage(uuid) || this.permissions.membersCanAddQueue;
   }
 
   /** 房间层面公示的个人待播上限（FRIENDS 房不限）。 */
@@ -140,9 +145,19 @@ export class Room {
     return this.visibility === 'PUBLIC' ? this.publicQueueLimit : 0;
   }
 
+  /** 共享音源只对非公开房开放，官方频道一律禁用。 */
+  get streamShare(): boolean {
+    return this.allowStreamShare && !this.isOfficial && this.visibility !== 'PUBLIC';
+  }
+
+  /** 功能未开启时不下发任何字段，帧内容与旧版完全一致。 */
+  streamShareView(): { streamShare?: boolean } {
+    return this.allowStreamShare ? { streamShare: this.streamShare } : {};
+  }
+
   /** 某成员实际受到的个人待播上限：房主与官方频道管理员豁免，0 表示不限。 */
   queueLimitFor(uuid: string): number {
-    if (this.isOfficial ? this.isAdmin(uuid) : this.isHost(uuid)) return 0;
+    if (this.canManage(uuid)) return 0;
     return this.maxQueuePerMember;
   }
 
@@ -308,11 +323,14 @@ export class Room {
   // ---------- 成员 ----------
 
   /** 顺位选出新房主：优先在线成员中最早加入者，其次任意最早加入者。 */
-  pickSuccessor(excludeUuid?: string): MemberState | null {
-    const candidates = [...this.members.values()].filter((m) => m.uuid !== excludeUuid);
-    const byJoin = (a: MemberState, b: MemberState) => a.joinSeq - b.joinSeq;
-    const online = candidates.filter((m) => m.presence === 'ONLINE').sort(byJoin);
-    return online[0] ?? candidates.sort(byJoin)[0] ?? null;
+  pickSuccessor(): MemberState | null {
+    // Map 保持加入顺序（同毫秒也确定）；断线恢复只修改成员，不会重新插入。
+    let first: MemberState | null = null;
+    for (const member of this.members.values()) {
+      if (member.presence === 'ONLINE') return member;
+      first ??= member;
+    }
+    return first;
   }
 
   memberView(m: MemberState): RoomMemberView {
@@ -324,12 +342,15 @@ export class Room {
       presence: m.presence,
       joinedAtMs: m.joinedAtMs,
       isAdmin: this.isAdmin(m.uuid),
+      ...(this.streamShare && m.sharedItemId !== undefined && m.sharedItemId === this.timeline.currentItem?.itemId
+        ? { sharedStream: true }
+        : {}),
     };
   }
 
-  voteSkipView(): VoteSkipState | null {
+  voteSkipView(nowMs?: number): VoteSkipState | null {
     const v = this.voteSkip;
-    if (!v) return null;
+    if (!v || (nowMs !== undefined && v.expiresAtMs <= nowMs)) return null;
     return { itemId: v.itemId, voters: [...v.voters], required: v.required, expiresAtMs: v.expiresAtMs };
   }
 
@@ -348,7 +369,8 @@ export class Room {
       serverTimeMs: nowMs,
       isOfficial: this.isOfficial,
       maxQueuePerMember: this.maxQueuePerMember,
-      voteSkip: this.voteSkipView(),
+      voteSkip: this.voteSkipView(nowMs),
+      ...this.streamShareView(),
     };
   }
 }

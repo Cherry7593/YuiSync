@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { after, before, describe, test } from 'node:test';
 import { openDatabase } from '../src/db.js';
+import { InviteStore } from '../src/social/invites.js';
 import { RoomManager } from '../src/room/room-manager.js';
 import { sleep, startServer, TestClient, testTrack, type Frame, type Started } from './helpers.js';
 
@@ -23,6 +24,40 @@ async function makeFriends(a: TestClient, b: TestClient): Promise<void> {
 
 const presenceOf = (uuid: string, extra: (d: any) => boolean = () => true) => (f: Frame) =>
   f.op === 'FRIEND_PRESENCE_UPDATE' && f.d.uuid === uuid && extra(f.d);
+
+test('邀请按收件人独立续期、撤销与消费；全局清理间隔内也严格过期', () => {
+  let now = 100;
+  const invites = new InviteStore(10, () => now);
+  const a = { uuid: 'a', username: 'Alice' };
+  const b = { uuid: 'b', username: 'Bob' };
+  invites.create('x', a, 'c');
+  const other = invites.create('x', b, 'c');
+  invites.create('x', a, 'b');
+  invites.create('y', b, 'a');
+  now++;
+  const renewed = invites.create('x', a, 'c');
+  assert.deepEqual(invites.listFor('c'), [renewed, other]);
+  invites.removeBetween('a', 'b');
+  assert.deepEqual(invites.listFor('a'), []);
+  assert.deepEqual(invites.listFor('b'), []);
+  assert.deepEqual(invites.listFor('c'), [renewed, other]);
+  now = 110;
+  assert.deepEqual(invites.listFor('c'), [renewed]);
+  assert.equal(invites.hasValid('c', 'x'), true);
+  now++;
+  assert.equal(invites.hasValid('c', 'x'), false);
+  assert.deepEqual(invites.listFor('c'), []);
+  invites.create('x', a, 'c');
+  invites.create('x', b, 'c');
+  const keep = invites.create('y', a, 'c');
+  invites.create('x', a, 'b');
+  invites.consume('c', 'x');
+  assert.deepEqual(invites.listFor('c'), [keep]);
+  assert.equal(invites.hasValid('b', 'x'), true);
+  invites.removeForRoom('x');
+  assert.equal(invites.hasValid('b', 'x'), false);
+  assert.deepEqual(invites.listFor('c'), [keep]);
+});
 
 describe('好友申请 / 同意 / 拒绝 / 删除', () => {
   let s: Started;
@@ -581,7 +616,7 @@ describe('审查回归：跨视图隐私、拉黑撤回、错误码一致、钩�
         blockedWords: [],
         onHookError: (_err, hook) => errors.push(hook),
       },
-      (_uuid, op) => sent.push(op),
+      (op) => () => sent.push(op),
     );
     rm.setHooks({
       checkJoin: () => undefined,

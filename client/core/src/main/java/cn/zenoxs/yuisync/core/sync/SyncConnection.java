@@ -9,9 +9,7 @@ import java.net.http.HttpClient;
 import java.net.http.WebSocket;
 import java.time.Duration;
 import java.util.ArrayList;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
 import java.util.concurrent.RejectedExecutionException;
@@ -70,6 +68,7 @@ public final class SyncConnection implements AutoCloseable {
     private final HttpClient http;
     private final AuthApi auth;
     private final ScheduledThreadPoolExecutor loop;
+    private volatile Thread loopThread;
     private volatile State state = State.DISCONNECTED;
     private final List<Listener> listeners = new java.util.concurrent.CopyOnWriteArrayList<>();
     private volatile AuthSession session;
@@ -82,7 +81,7 @@ public final class SyncConnection implements AutoCloseable {
     private int attempt;
     private int reqSeq;
     private CompletableFuture<WebSocket> sendChain = CompletableFuture.completedFuture(null);
-    private final Map<String, Pending<?>> pending = new HashMap<>();
+    private final PendingRequests pending;
     private final List<ScheduledFuture<?>> pingTasks = new ArrayList<>();
     private CompletableFuture<JsonObject> connectFuture;
     private JsonObject lastAuthOk;
@@ -103,10 +102,12 @@ public final class SyncConnection implements AutoCloseable {
         this.loop = new ScheduledThreadPoolExecutor(1, r -> {
             Thread t = new Thread(r, "yuisync-sync");
             t.setDaemon(true);
+            loopThread = t;
             return t;
         });
         this.loop.setExecuteExistingDelayedTasksAfterShutdownPolicy(false);
         this.loop.setRemoveOnCancelPolicy(true);
+        this.pending = new PendingRequests(loop, options.requestTimeout());
     }
 
     static URI normalize(URI u) {
@@ -143,10 +144,6 @@ public final class SyncConnection implements AutoCloseable {
 
     public AuthSession session() {
         return session;
-    }
-
-    public TimeSource timeSource() {
-        return time;
     }
 
     /** 按当前时钟偏移估计的服务端时间。 */
@@ -192,10 +189,17 @@ public final class SyncConnection implements AutoCloseable {
 
     private void openSocket() throws Exception {
         int g = ++gen;
-        WebSocket w = http.newWebSocketBuilder()
+        var opening = http.newWebSocketBuilder()
                 .connectTimeout(Duration.ofSeconds(10))
-                .buildAsync(wsUri, new WsListener(g))
-                .get(15, TimeUnit.SECONDS);
+                .buildAsync(wsUri, new WsListener(g));
+        WebSocket w;
+        try {
+            w = opening.get(15, TimeUnit.SECONDS);
+        } catch (Exception e) {
+            closedGen = g;
+            opening.thenAccept(WebSocket::abort); // 超时后才完成的握手不能遗留孤立连接。
+            throw e;
+        }
         if (state == State.CLOSED) {
             w.abort();
             return;
@@ -206,10 +210,13 @@ public final class SyncConnection implements AutoCloseable {
         d.addProperty("token", session.token());
         CompletableFuture<Frame> authF = new CompletableFuture<>();
         String reqId = "auth-" + g;
-        register(reqId, new Pending<>(authF, Function.identity()));
+        pending.register(reqId, authF, frame -> {
+            if (!Protocol.AUTH_OK.equals(frame.op())) throw new SyncException("BAD_RESPONSE", "同步服握手响应不正确");
+            return frame;
+        });
         sendFrame(Protocol.AUTH, reqId, d);
         authF.whenComplete((frame, err) -> {
-            if (g != gen) return;
+            if (g != gen || g == closedGen) return;
             if (err != null) {
                 if (err instanceof SyncException se && "AUTH_FAILED".equals(se.code())) session = null;
                 WebSocket cur = ws;
@@ -257,8 +264,9 @@ public final class SyncConnection implements AutoCloseable {
         if (g != gen || closedGen == g) return;
         closedGen = g;
         ws = null;
+        sendChain = CompletableFuture.completedFuture(null);
         stopPings();
-        failPending(new SyncException("DISCONNECTED", "与同步服的连接已断开"));
+        pending.failAll(new SyncException("DISCONNECTED", "与同步服的连接已断开"));
         State prev = state;
         if (prev == State.CLOSED) return;
         if (prev == State.CONNECTING && !reconnecting) {
@@ -280,6 +288,7 @@ public final class SyncConnection implements AutoCloseable {
     }
 
     private void scheduleReconnect() {
+        if (state == State.CLOSED) return; // 断线监听器可能已主动关闭。
         long[] b = options.backoffMs();
         long delay = b[Math.min(attempt, b.length - 1)];
         attempt++;
@@ -307,28 +316,16 @@ public final class SyncConnection implements AutoCloseable {
     @Override
     public void close() {
         if (state == State.CLOSED) return;
-        CompletableFuture<Void> done = new CompletableFuture<>();
         try {
-            loop.execute(() -> {
-                state = State.CLOSED;
-                stopPings();
-                failPending(new SyncException("CLOSED", "连接已关闭"));
-                if (connectFuture != null) {
-                    connectFuture.completeExceptionally(new SyncException("CLOSED", "连接已关闭"));
-                    connectFuture = null;
-                }
-                WebSocket w = ws;
-                ws = null;
-                if (w != null) {
-                    w.sendClose(WebSocket.NORMAL_CLOSURE, "client closing")
-                            .orTimeout(1, TimeUnit.SECONDS)
-                            .whenComplete((a, b) -> w.abort());
-                }
-                done.complete(null);
-            });
-            done.get(3, TimeUnit.SECONDS);
+            if (Thread.currentThread() == loopThread) {
+                closeOnLoop(); // 监听器及 future 的回调也可以主动断开，不能等待自身。
+            } else {
+                CompletableFuture.runAsync(this::closeOnLoop, loop).get(3, TimeUnit.SECONDS);
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
         } catch (Exception ignored) {
-            // 关闭尽力而为
+            // 网络握手仍在阻塞时，由 shutdownNow 解除 I/O，已入队的关闭任务随后清理请求。
         } finally {
             state = State.CLOSED;
             loop.shutdown();
@@ -336,18 +333,27 @@ public final class SyncConnection implements AutoCloseable {
         }
     }
 
-    // ======================= 请求 / 发送 =======================
-
-    /** 待响应请求：{@code onLoop} 在同步线程上、future 完成之前执行，保证与后续广播帧严格有序。 */
-    private record Pending<T>(CompletableFuture<T> future, Function<Frame, T> onLoop) {
-        void complete(Frame frame) {
-            try {
-                future.complete(onLoop.apply(frame));
-            } catch (RuntimeException e) {
-                future.completeExceptionally(e);
-            }
+    private void closeOnLoop() {
+        state = State.CLOSED;
+        closedGen = gen;
+        stopPings();
+        SyncException error = new SyncException("CLOSED", "连接已关闭");
+        pending.failAll(error);
+        if (connectFuture != null) {
+            connectFuture.completeExceptionally(error);
+            connectFuture = null;
+        }
+        WebSocket w = ws;
+        ws = null;
+        sendChain = CompletableFuture.completedFuture(null);
+        if (w != null) {
+            w.sendClose(WebSocket.NORMAL_CLOSURE, "client closing")
+                    .orTimeout(1, TimeUnit.SECONDS)
+                    .whenComplete((a, b) -> w.abort());
         }
     }
+
+    // ======================= 请求 / 发送 =======================
 
     /** 发送带 reqId 的请求；成功返回响应帧（ACK / ROOM_SNAPSHOT），服务端 ERROR 以 {@link SyncException} 失败。 */
     public CompletableFuture<Frame> request(String op, JsonObject d) {
@@ -363,27 +369,10 @@ public final class SyncConnection implements AutoCloseable {
                 return;
             }
             String reqId = "c-" + (++reqSeq);
-            register(reqId, new Pending<>(f, onLoop));
+            pending.register(reqId, f, onLoop);
             sendFrame(op, reqId, d);
         });
         return f;
-    }
-
-    private void register(String reqId, Pending<?> p) {
-        CompletableFuture<?> f = p.future();
-        pending.put(reqId, p);
-        ScheduledFuture<?> t = loop.schedule(() -> {
-            if (pending.remove(reqId) != null) {
-                f.completeExceptionally(new SyncException("TIMEOUT", "同步服响应超时"));
-            }
-        }, options.requestTimeout().toMillis(), TimeUnit.MILLISECONDS);
-        f.whenComplete((r, e) -> t.cancel(false));
-    }
-
-    private void failPending(SyncException e) {
-        List<Pending<?>> all = new ArrayList<>(pending.values());
-        pending.clear();
-        all.forEach(p -> p.future().completeExceptionally(e));
     }
 
     private void sendFrame(String op, String reqId, JsonObject d) {
@@ -395,7 +384,14 @@ public final class SyncConnection implements AutoCloseable {
         WebSocket w = ws;
         if (w == null) return;
         // java.net.http.WebSocket 要求上一帧发送完成后才能发送下一帧。
-        sendChain = sendChain.handle((x, e) -> null).thenCompose(x -> w.sendText(text.get(), true));
+        int g = gen;
+        sendChain = sendChain.thenCompose(x -> w.sendText(text.get(), true).whenComplete((sent, error) -> {
+            if (error != null) submit(null, () -> {
+                if (ws != w) return;
+                w.abort();
+                onSocketClosed(g, -1, SyncException.describe(error));
+            });
+        }));
     }
 
     private void startPings() {
@@ -431,7 +427,7 @@ public final class SyncConnection implements AutoCloseable {
     // ======================= 接收 =======================
 
     private void onFrame(int g, String text, double recvMs) {
-        if (g != gen) return;
+        if (g != gen || g == closedGen || state == State.CLOSED) return;
         JsonObject env;
         try {
             JsonElement e = JsonParser.parseString(text);
@@ -445,22 +441,16 @@ public final class SyncConnection implements AutoCloseable {
         String reqId = Protocol.str(env, "reqId");
         JsonObject d = env.has("d") && env.get("d").isJsonObject() ? env.getAsJsonObject("d") : new JsonObject();
         if (op == null) return;
-        if (Protocol.TIME_PONG.equals(op)) {
+        if (reqId == null && Protocol.TIME_PONG.equals(op)) {
             if (d.has("t0") && d.has("t1") && d.has("t2")) {
                 clock.addSample(d.get("t0").getAsDouble(), d.get("t1").getAsDouble(), d.get("t2").getAsDouble(), recvMs);
             }
             return;
         }
         if (reqId != null) {
-            Pending<?> p = pending.remove(reqId);
-            if (p != null) {
-                if (Protocol.ERROR.equals(op)) {
-                    p.future().completeExceptionally(SyncException.fromError(d));
-                } else {
-                    p.complete(new Frame(op, d));
-                }
-                return;
-            }
+            // 已超时或重复的响应也不是广播。
+            pending.receive(reqId, op, d);
+            return;
         }
         listeners.forEach(l -> safe(() -> l.onEvent(op, d)));
     }
@@ -509,9 +499,17 @@ public final class SyncConnection implements AutoCloseable {
                 double recv = time.nowMs();
                 String s = buf.toString();
                 buf.setLength(0);
-                submit(null, () -> onFrame(g, s, recv));
+                // 处理完本帧再拉下一帧，避免网络线程把整条消息流堆到同步线程队列。
+                submit(null, () -> {
+                    try {
+                        onFrame(g, s, recv);
+                    } finally {
+                        if (ws == webSocket) webSocket.request(1);
+                    }
+                });
+            } else {
+                webSocket.request(1);
             }
-            webSocket.request(1);
             return null;
         }
 

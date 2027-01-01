@@ -167,6 +167,35 @@
 - **建房升级**：`ROOM_CREATE.initial` 可带 `singleLoop?: boolean`，与当前曲目一起延续；降级到私人房间时同样保留。
 - **兼容**：协议仍为 `v: 1`。旧客户端忽略 `singleLoop`，重播时按普通时间轴更新对齐；旧同步服回 `UNKNOWN_OP`，客户端提示「当前同步服暂不支持此操作」，房间与播放不受影响。
 
+### 4.8 同房限时共享音源（可选，服务端 `YUISYNC_ALLOW_STREAM_SHARE=true`，默认关闭）
+
+> 状态：服务端与客户端均已实现。旧客户端忽略新字段与消息；旧服务端或未开启时，客户端沿用静音同步与原有文案。
+>
+> ADR-002 的唯一例外。未开启时不下发任何新字段，`STREAM_SHARE_REQUEST` 回 `UNKNOWN_OP`，携带直链的 `STREAM_SHARE_OFFER` 照旧回 `FORBIDDEN_PAYLOAD`。
+
+- **适用范围**：仅非公开、非官方频道的在线房间，且当前曲目 `track.source` 为 `netease`。`ROOM_SNAPSHOT.streamShare?: boolean` 与 `ROOM_SETTINGS_UPDATED.streamShare?: boolean` 告知本房间当前是否可用，缺失按 `false`。
+- **按需询问**：无权限成员先上报 `UNAVAILABLE_VIP` 再请求；服务端一次只询问一名正常播放当前曲目的成员，5 秒无应答换下一名，拿到一条后供后续请求者复用。
+
+| 消息 | 方向 | 负载 | 说明 |
+|---|---|---|---|
+| `STREAM_SHARE_REQUEST` | C2S | `{ roomId?, itemId, staleShareId? }` | 请求者须已对该 `itemId` 上报 `UNAVAILABLE_VIP`（无版权不适用）。ACK 附 `status`：`READY`（已推送）/ `PENDING`（正在询问）/ `NONE`（暂无人可提供，之后有人就绪会补问）。直链失效时带上 `staleShareId` 触发重取。等待期间改报其他健康状态或断线即失去资格，需重新请求。限流为令牌桶：每人容量 20，每分钟回满 |
+| `STREAM_SHARE_NEEDED` | S2C | `{ roomId, itemId, refresh }` | 只发给被询问的成员；`refresh: true` 要求绕过本机缓存重新解析。不认识或无法提供时忽略即可 |
+| `STREAM_SHARE_OFFER` | C2S | `{ roomId, itemId, streamUrl, expiresInMs }` | 只接受本轮被询问、且最近以本机权限正常播放当前曲目的成员（短暂缓冲不影响；断线恢复后须重新上报 `READY`），无人等待时回 `STALE_STATE`；字段必须完全一致，多余字段（含 Cookie、`freeTrialInfo`）一律 `FORBIDDEN_PAYLOAD`。ACK 附 `accepted` |
+| `STREAM_SHARE_GRANT` | S2C | `{ roomId, itemId, shareId, streamUrl, expiresInMs }` | 只发给请求者；直链不出现在 ACK 中 |
+| `STREAM_SHARE_REVOKED` | S2C | `{ roomId, itemId, shareId }` | 提供者离房或房间转为公开，持有该 `shareId` 的成员须立即停用。没有送达确认，换发或切歌前每次 `ROOM_RESUME` 都会重发，客户端忽略与当前持有不符的 `shareId` |
+
+- **直链约束**：只接受 `https://m<1-4 位数字><0-3 位小写字母>.music.126.net/….mp3`，长度 ≤ 2048；拒绝其他主机（含图片 CDN）、IP、端口、userinfo、fragment、控制字符，以及（含百分号编码后的）`MUSIC_U` / `MUSIC_A` / `__csrf` / `cookie`。网易云接口常返回 `http://`，同一 CDN 路径支持 https，由提供者在本机升级后再发送；服务端不接受 `http:`。
+- **有效期**：`expiresInMs` 为 ≥ 10000 的整数，服务端最多保留 20 分钟；`STREAM_SHARE_GRANT` 中为剩余时间，可能略低于 10000。
+- **生命周期**：只在内存中绑定 `(roomId, itemId)`，不落盘、不写日志，不进入快照、公开房间列表、大厅或桥接视图。切歌、停播、提供者离房、房间回收、转为 `PUBLIC` 时立即清空；暂停、Seek 与单曲循环重播保留。
+- **健康上报**：靠共享音源播放的成员发送 `MEMBER_HEALTH_REPORT { health: "READY", sharedStream: true }`，成员视图相应出现 `sharedStream: true`；这类成员不会被询问。
+- 其余所有操作与桥接通道的禁止内容扫描不变。
+- **客户端约束**：
+  - 每次打开曲目都先用本机权限，只有缺 VIP 时才用共享直链；收到后按同一白名单再校验一次。
+  - 拉流使用独立 HTTP 客户端：不带 Cookie，不跟随任何重定向。直链与音频字节都只在内存中，不写磁盘缓存与日志。
+  - 直链连续失效最多重取 2 次，仍失败则静音同步并提示；切歌、重新登录，或用某条直链实际播放（不含暂停）超过 1 分钟后重新计数。比曲目时长早 3 秒以上结束按失效处理。
+  - 切歌、停播、离房、收到撤销或 `streamShare` 变为 `false` 时立即清空，并中止在途请求与读取。断线宽限期内保留，恢复后重新上报；重连但恢复房间失败时收发都停用，直到拿到完整房间快照。
+  - 被询问时，只有正用本机权限播放该曲的成员才应答；解析失败、试听片段或地址不合规时静默忽略。
+
 ---
 
 ## 5. 断线重连与异常处理

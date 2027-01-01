@@ -43,6 +43,11 @@ public final class Mp3Container implements AudioContainer {
         long from = p.offsetOfFrame(Math.max(0, targetFrame - 14));
         InputStream in = fetcher.streamFrom(from);
         if (in == null) return null;
-        return Mp3StreamDecoder.fromOffset(new BufferedInputStream(in, 32 * 1024), from, p, startMs);
+        try {
+            return Mp3StreamDecoder.fromOffset(new BufferedInputStream(in, 32 * 1024), from, p, startMs);
+        } catch (IOException | RuntimeException e) {
+            in.close();
+            throw e;
+        }
     }
 }

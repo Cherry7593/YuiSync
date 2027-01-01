@@ -6,7 +6,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.LinkedBlockingDeque;
 import java.util.concurrent.TimeUnit;
 import java.util.function.DoubleSupplier;
 import java.util.logging.Level;
@@ -83,7 +83,8 @@ public final class AudioEngine implements AutoCloseable {
     private final MusicSourceProvider source;
     private final AudioOutput output;
     private final Thread thread;
-    private final LinkedBlockingQueue<Cmd> commands = new LinkedBlockingQueue<>();
+    private final LinkedBlockingDeque<Cmd> commands = new LinkedBlockingDeque<>();
+    private boolean closed; // 与生产者入队共用 commands 监视器，消费者不持锁执行命令。
     private volatile Listener listener = new Listener() {
     };
     private volatile PlaybackState state = PlaybackState.IDLE;
@@ -135,40 +136,62 @@ public final class AudioEngine implements AutoCloseable {
         this.listener = l;
     }
 
+    /** 待处理指令数（包内诊断，不含正在执行的指令）。 */
+    int pendingCommandCount() {
+        return commands.size();
+    }
+
+    private boolean post(Cmd command) {
+        synchronized (commands) {
+            if (closed) return false;
+            // 解码或打开设备阻塞时，只保留连续拖动 / 连续切歌的最后一个目标。
+            // 单消费者只从队首取，队尾若已被取走，pollLast 只会得到 null。
+            if ((command instanceof Seek && commands.peekLast() instanceof Seek)
+                    || (command instanceof Load && commands.peekLast() instanceof Load)) {
+                commands.pollLast();
+            }
+            if (command instanceof Shutdown) closed = true;
+            commands.addLast(command);
+            return true;
+        }
+    }
+
     /** 加载曲目；{@code position} 会在打开完成、真正起播前再次取值，用于缓冲追赶补偿。 */
     public void load(TrackRef track, DoubleSupplier position, boolean play) {
-        commands.add(new Load(track, position, play));
+        post(new Load(track, position, play));
     }
 
     /** 立即硬对齐：清空设备缓冲并重新定位（同样做缓冲追赶补偿）。 */
     public void seek(DoubleSupplier position) {
-        commands.add(new Seek(position));
+        post(new Seek(position));
     }
 
     /** 从暂停恢复；{@code expected} 非空时按期望位置做追赶。 */
     public void play(DoubleSupplier expected) {
-        commands.add(new Play(expected));
+        post(new Play(expected));
     }
 
     public void pause() {
-        commands.add(new Pause());
+        post(new Pause());
     }
 
     public void stop() {
-        commands.add(new Stop());
+        post(new Stop());
     }
 
     /**
      * 平滑重定位（不清空设备缓冲）：{@code deltaMs > 0} 表示本机落后，向前跳读；{@code < 0} 表示超前，插入静音等待。
      */
     public void nudge(double deltaMs) {
-        commands.add(new Nudge(deltaMs));
+        post(new Nudge(deltaMs));
     }
 
     /** null 查询，空串恢复系统默认。枚举和切换都串行投递，不在调用线程打开或关闭音频设备。 */
     public CompletableFuture<JavaSoundOutput.DeviceStatus> audioDevice(String name) {
         CompletableFuture<JavaSoundOutput.DeviceStatus> result = new CompletableFuture<>();
-        commands.add(new Device(name, result));
+        if (!post(new Device(name, result))) {
+            result.completeExceptionally(new IllegalStateException("音频引擎已关闭"));
+        }
         return result;
     }
 
@@ -239,7 +262,8 @@ public final class AudioEngine implements AutoCloseable {
 
     @Override
     public void close() {
-        commands.add(new Shutdown());
+        post(new Shutdown());
+        if (Thread.currentThread() == thread) return;
         try {
             thread.join(2000);
         } catch (InterruptedException e) {
@@ -278,8 +302,18 @@ public final class AudioEngine implements AutoCloseable {
         } catch (InterruptedException ignored) {
             // 关闭
         } finally {
-            closeDecoder();
-            output.close();
+            synchronized (commands) {
+                closed = true;
+            }
+            // 中断可能发生在处理 Shutdown 之前；设备查询也必须有结果。
+            for (Cmd cmd; (cmd = commands.poll()) != null; ) {
+                if (cmd instanceof Device d) d.result().completeExceptionally(new IllegalStateException("音频引擎已关闭"));
+            }
+            try {
+                closeDecoder();
+            } finally {
+                output.close();
+            }
         }
     }
 

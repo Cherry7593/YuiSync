@@ -13,6 +13,7 @@ import cn.zenoxs.yuisync.core.model.RoomMember;
 import cn.zenoxs.yuisync.core.model.RoomPermissions;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.room.RoomSnapshot;
+import cn.zenoxs.yuisync.core.room.StreamShareStatus;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
@@ -184,6 +185,20 @@ class UiLogicTest {
         assertEquals(Messages.UNAVAILABLE_COPYRIGHT, RoomView.degradeNotice(PlaybackState.UNAVAILABLE, null));
         assertEquals(Messages.LOAD_FAILED, RoomView.degradeNotice(PlaybackState.ERROR, null));
         assertNull(RoomView.degradeNotice(PlaybackState.PLAYING, null));
+
+        // 同房共享音源
+        RoomMember shared = new RoomMember("a", "A", false, "READY", "ONLINE", 0, false, true);
+        assertEquals("共享音源", RoomView.memberStatus(shared));
+        assertFalse(RoomView.memberDegraded(shared));
+        var vip = new TrackUnavailableException(TrackUnavailableException.Reason.VIP, "vip");
+        var lost = new cn.zenoxs.yuisync.core.audio.SharedStreamException("sh_1");
+        assertEquals("正在通过同房成员共享音源播放", RoomView.degradeNotice(PlaybackState.PLAYING, null, StreamShareStatus.PLAYING));
+        assertEquals("共享音源暂时不可用，已静音同步房间进度", RoomView.degradeNotice(PlaybackState.UNAVAILABLE, vip, StreamShareStatus.FAILED));
+        assertEquals("共享音源暂时不可用，已静音同步房间进度", RoomView.degradeNotice(PlaybackState.ERROR, lost, StreamShareStatus.FAILED));
+        assertEquals("当前歌曲需要网易云 VIP，已静音同步房间进度", RoomView.degradeNotice(PlaybackState.UNAVAILABLE, vip, StreamShareStatus.NONE));
+        assertEquals(Messages.LOAD_FAILED, RoomView.degradeNotice(PlaybackState.ERROR, null, StreamShareStatus.NONE));
+        assertNull(RoomView.degradeNotice(PlaybackState.PLAYING, null, StreamShareStatus.NONE));
+        assertNull(RoomView.degradeNotice(PlaybackState.BUFFERING, null, StreamShareStatus.PLAYING));
         assertEquals("晴天 · 周杰伦", RoomView.titleLine(SUNNY));
     }
 

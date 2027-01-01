@@ -8,6 +8,7 @@ import org.junit.jupiter.api.Test;
 import java.util.List;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -62,6 +63,34 @@ class AudioEngineTest {
         System.out.printf("缓冲追赶补偿后误差 %.2fms（打开耗时 %.0fms）%n", err, engine.lastOpenLatencyMs());
         assertTrue(engine.lastOpenLatencyMs() >= 400);
         assertTrue(Math.abs(err) < 15, "追赶补偿后误差应很小，实际 " + err);
+    }
+
+    @Test
+    void bufferedLoadAndSeekBurstsKeepFinalTargetAndPause() throws Exception {
+        var source = MemoryPcmSource.playable();
+        engine = new AudioEngine(source, new MockAudioOutput());
+        var backlog = new AtomicInteger();
+        TrackRef first = track(10_000);
+        TrackRef last = new TrackRef("test", "last", "末曲", List.of(), 10_000);
+        engine.setListener(new AudioEngine.Listener() {
+            @Override public void onStateChanged(PlaybackState state, TrackRef t) {
+                if (state != PlaybackState.BUFFERING || t != first) return;
+                // 回调返回前音频线程不会消费新指令，稳定制造积压。
+                for (int i = 0; i < 500; i++) engine.load(first, () -> 0, true);
+                engine.load(last, () -> 0, true);
+                engine.pause();
+                for (int i = 0; i <= 500; i++) {
+                    int target = i * 10;
+                    engine.seek(() -> target);
+                }
+                backlog.set(engine.pendingCommandCount());
+            }
+        });
+        engine.load(first, () -> 0, true);
+        Await.until("末曲暂停", 2000, () -> engine.track() == last && engine.state() == PlaybackState.PAUSED);
+        assertEquals(3, backlog.get(), "只应积压末次 Load、Pause 和末次 Seek");
+        assertEquals(5000, engine.positionMs(), 0.1);
+        assertEquals(2, source.opens.get());
     }
 
     @Test

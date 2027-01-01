@@ -215,7 +215,7 @@ public final class RoomScreen extends BaseScreen {
         // 无 VIP / 无版权降级提示（窄栏自动折两行）
         PlaybackState state = client().engine().state();
         String notice = track == null || (s.local() && state == PlaybackState.UNAVAILABLE) ? null
-                : RoomView.degradeNotice(state, client().engine().lastError());
+                : RoomView.degradeNotice(state, client().engine().lastError(), client().rooms().streamShareStatus());
         List<String> noticeLines = notice == null ? List.of() : g.wrap(notice, iw - 8, 2);
         // 封面按剩余空间自适应：先保证标题 / 提示 / 进度 / 播控 / 两行歌词放得下
         int reserved = 24 + (noticeLines.isEmpty() ? 0 : noticeLines.size() * 10 + 8) + 24 + 30 + 20 + 26 + (fmOn ? 18 : 0)
@@ -374,7 +374,7 @@ public final class RoomScreen extends BaseScreen {
         UUID account = session.accountId();
         FavoritesStore.View fav = session.favorites(account);
         long id = FavoritesStore.songId(track);
-        boolean on = fav.contains(track);
+        boolean on = fav.ids().contains(id);
         // 读取失败时仍可点击：会重读文件，仍读不了则提示检查本地文件。
         boolean enabled = id > 0 && fav.state() != FavoritesStore.State.LOADING && !favoriteBusy.contains(account + "/" + id);
         button(g, r, on ? Messages.Favorites.REMOVE : Messages.Favorites.ADD, Btn.SECONDARY, enabled,

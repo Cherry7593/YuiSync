@@ -82,8 +82,8 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     sessions,
     authTimeoutMs: config.authTimeoutMs,
     heartbeatIntervalMs: config.heartbeatIntervalMs,
-    roomCreateLimiter: new RateLimiter(config.rateLimit.roomCreatePerMinute, 60_000),
-    queueAddLimiter: new RateLimiter(config.rateLimit.queueAddPerMinute, 60_000),
+    roomCreateLimiter: new RateLimiter(config.rateLimit.roomCreatePerMinute),
+    queueAddLimiter: new RateLimiter(config.rateLimit.queueAddPerMinute),
     onInternalError: (err, op) => app.log.error({ err, op }, 'WS 操作内部错误'),
   });
   let channel: OfficialChannelOptions | undefined;
@@ -110,9 +110,10 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       publicMaxQueuePerMember: config.publicMaxQueuePerMember,
       voteSkipRatio: config.voteSkipRatio,
       voteSkipWindowMs: config.voteSkipWindowMs,
+      allowStreamShare: config.allowStreamShare,
       ...(channel ? { channel } : {}),
     },
-    gateway.sendTo,
+    gateway.prepareBroadcast,
   );
   const idle = channel ? new IdleService(db, config.channel, rooms, app.log, deps.playlistFetch, deps.idlePlaylist) : undefined;
   if (channel) {
@@ -121,14 +122,17 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
       '官方频道已启用',
     );
   }
+  if (config.allowStreamShare) {
+    app.log.warn('YUISYNC_ALLOW_STREAM_SHARE=true：非公开房成员可共享当前曲目的限时音频直链，请自行确认合规责任');
+  }
   const social = new SocialService({
     store: new SocialStore(db),
     invites: new InviteStore(config.inviteTtlMs),
     rooms,
     send: gateway.sendTo,
     isOnline: gateway.isOnline,
-    friendRequestLimiter: new RateLimiter(config.rateLimit.friendRequestPerMinute, 60_000),
-    inviteLimiter: new RateLimiter(config.rateLimit.inviteSendPerMinute, 60_000),
+    friendRequestLimiter: new RateLimiter(config.rateLimit.friendRequestPerMinute),
+    inviteLimiter: new RateLimiter(config.rateLimit.inviteSendPerMinute),
   });
   rooms.setHooks(social);
   gateway.bindRooms(rooms);
@@ -165,7 +169,7 @@ export async function buildServer(config: ServerConfig, deps: ServerDeps = {}): 
     challenges,
     sessions,
     verifier,
-    limiter: new RateLimiter(config.rateLimit.authPerMinute, 60_000),
+    limiter: new RateLimiter(config.rateLimit.authPerMinute),
   });
 
   app.get('/api/v1/rooms/public', async () => ({ rooms: rooms.listPublic() }));

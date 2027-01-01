@@ -17,6 +17,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.AbstractList;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -89,7 +90,21 @@ class BatchQueueSyncTest {
                 List.of("--import", patch.toUri().toString()));
              YuiSyncClient host = client(server, "LegacyHost")) {
             host.connect().get(15, TimeUnit.SECONDS);
-            host.createRoom("旧服", "PUBLIC").get(5, TimeUnit.SECONDS);
+            var room = host.createRoom("旧服", "PUBLIC").get(5, TimeUnit.SECONDS);
+
+            // 复制曲目列表期间恰好离开再回到同一房间：ID 相同，但旧批次不能再降级为无房间校验的单点。
+            var transport = host.onlineTransport();
+            List<TrackRef> switching = new AbstractList<>() {
+                @Override public int size() { return 1; }
+                @Override public TrackRef get(int index) {
+                    transport.leave().join();
+                    transport.join(room.roomCode()).join();
+                    return tracks("stale", 1).getFirst();
+                }
+            };
+            var stale = assertThrows(ExecutionException.class,
+                    () -> host.addTracks(switching, room.roomId()).get(5, TimeUnit.SECONDS));
+            assertEquals("STALE_STATE", code(stale));
 
             // 逐首加入：第 1 首起播，之后 3 首进队列，第 5 首遇到 QUEUE_FULL 停止。
             // （若走批量协议会得到 3 + 2，可借此区分确实发生了降级。）

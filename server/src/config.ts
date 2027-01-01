@@ -49,6 +49,8 @@ export interface ServerConfig {
    * `/api/v1/bridge/*` 回 503、`/bridge/ws` 拒绝升级。
    */
   bridgeToken: string;
+  /** 非公开房内共享当前曲目的限时音频直链（`YUISYNC_ALLOW_STREAM_SHARE`）。默认 false，见 ADR-002。 */
+  allowStreamShare: boolean;
   rateLimit: {
     /** 每 IP 每分钟认证请求数（challenge + verify）。 */
     authPerMinute: number;
@@ -200,6 +202,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     voteSkipRatio: envFloat(env.YUISYNC_VOTE_SKIP_RATIO, 0.5, 0.1, 1.0),
     voteSkipWindowMs: envInt(env.YUISYNC_VOTE_SKIP_WINDOW_MS, 30_000, 3000),
     bridgeToken: loadBridgeToken(env),
+    allowStreamShare: envBool(env.YUISYNC_ALLOW_STREAM_SHARE, false),
     rateLimit: {
       authPerMinute: envInt(env.YUISYNC_RL_AUTH_PER_MIN, 30, 1),
       roomCreatePerMinute: envInt(env.YUISYNC_RL_ROOM_CREATE_PER_MIN, 10, 1),

@@ -62,6 +62,7 @@ public final class Labels {
     public static final String HEALTH_RECONNECTING = "重连中";
     public static final String HEALTH_NO_VIP = "无VIP";
     public static final String HEALTH_NO_COPYRIGHT = "无版权";
+    public static final String HEALTH_SHARED = "共享音源";
 
     // HUD
     public static final String POS_TOP_LEFT = "左上";

@@ -85,7 +85,7 @@ public final class FavoritesStore implements AutoCloseable {
 
     /** 网易云歌曲 ID；不是网易云曲目时返回 0（不可收藏）。 */
     public static long songId(TrackRef t) {
-        if (t == null || !NeteaseTrack.SOURCE.equals(t.source()) || !t.trackId().matches("[0-9]{1,19}")) return 0;
+        if (t == null || !NeteaseTrack.SOURCE.equals(t.source()) || !NeteaseTrack.digits(t.trackId(), 19)) return 0;
         try {
             return Long.parseLong(t.trackId());
         } catch (NumberFormatException e) {
@@ -244,7 +244,7 @@ public final class FavoritesStore implements AutoCloseable {
 
     /** 只接受精确整数：getAsInt / getAsLong 会把小数截断、把超大数回绕。 */
     private static long integer(JsonElement e) throws IOException {
-        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber() || !e.getAsString().matches("[0-9]{1,18}")) {
+        if (e == null || !e.isJsonPrimitive() || !e.getAsJsonPrimitive().isNumber() || !NeteaseTrack.digits(e.getAsString(), 18)) {
             throw new IOException("收藏文件字段类型不符");
         }
         return Long.parseLong(e.getAsString());

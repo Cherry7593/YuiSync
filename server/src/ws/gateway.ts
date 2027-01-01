@@ -1,28 +1,20 @@
 import type { IncomingMessage, Server } from 'node:http';
 import type { Duplex } from 'node:stream';
-import { WebSocket, WebSocketServer, type RawData } from 'ws';
+import { type WebSocket, WebSocketServer } from 'ws';
+import { AUTH_REQUIRED, encode, rejectUpgrade, SocketGroup, type Peer } from './transport.js';
 import type { SessionStore, SessionUser } from '../auth/sessions.js';
 import {
   C2S,
   findForbiddenContent,
   isObject,
-  parseEnvelope,
   PROTOCOL_VERSION,
   ProtocolError,
   S2C,
   type Envelope,
-  type ErrorCode,
 } from '../protocol.js';
 import type { RoomManager } from '../room/room-manager.js';
 import type { SocialService } from '../social/service.js';
 import type { RateLimiter } from '../util/rate-limiter.js';
-
-/** WebSocket 关闭码（应用私有区间 4000-4999）。 */
-export const CLOSE_CODES = {
-  AUTH_REQUIRED: 4401,
-  REPLACED: 4002,
-  SHUTDOWN: 1001,
-} as const;
 
 /** 其他 WS 通道（如 `/bridge/ws`）的升级处理器。 */
 export type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer, url: URL) => void;
@@ -30,11 +22,8 @@ export type UpgradeHandler = (req: IncomingMessage, socket: Duplex, head: Buffer
 const MAX_FRAME_BYTES = 64 * 1024;
 const REPLY_CACHE_SIZE = 64;
 
-interface Connection {
-  ws: WebSocket;
+interface Connection extends Peer {
   user: SessionUser | null;
-  alive: boolean;
-  authTimer: NodeJS.Timeout | undefined;
   /**
    * 本连接最近 reqId → 已发送的响应帧，客户端重发同一 reqId 时幂等重放。
    * 按连接隔离：重连后客户端 reqId 计数器可能重置，跨连接共享会误命中旧响应；
@@ -59,13 +48,14 @@ export interface GatewayOptions {
  */
 export class WsGateway {
   private readonly wss = new WebSocketServer({ noServer: true, maxPayload: MAX_FRAME_BYTES });
-  private readonly conns = new Set<Connection>();
+  private readonly sockets: SocketGroup<Connection>;
   private readonly byUser = new Map<string, Connection>();
   private rooms: RoomManager | undefined;
   private social: SocialService | undefined;
-  private heartbeat: NodeJS.Timeout | undefined;
 
-  constructor(private readonly opts: GatewayOptions) {}
+  constructor(private readonly opts: GatewayOptions) {
+    this.sockets = new SocketGroup(opts);
+  }
 
   bindRooms(rooms: RoomManager): void {
     this.rooms = rooms;
@@ -78,10 +68,19 @@ export class WsGateway {
   /** 用户当前是否有已认证的活跃连接。 */
   isOnline = (uuid: string): boolean => this.byUser.has(uuid);
 
-  /** 供 RoomManager 投递 S2C 消息。 */
+  /** 每次房间广播独享一个帧；第一位在线收件人触发编码，绝不跨广播或社交视图复用。 */
+  prepareBroadcast = (op: string, d: unknown) => {
+    let frame: string | undefined;
+    return (uuid: string): void => {
+      const conn = this.byUser.get(uuid);
+      if (conn) this.sockets.send(conn, frame ??= encode(op, d));
+    };
+  };
+
+  /** 社交消息按查看者单独编码。 */
   sendTo = (uuid: string, op: string, d: unknown): void => {
     const conn = this.byUser.get(uuid);
-    if (conn) this.sendRaw(conn, encode(op, d));
+    if (conn) this.sockets.send(conn, encode(op, d));
   };
 
   /**
@@ -94,7 +93,7 @@ export class WsGateway {
       try {
         url = new URL(req.url ?? '/', 'http://localhost');
       } catch {
-        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        rejectUpgrade(socket, 400, 'Bad Request');
         return;
       }
       const extra = extraRoutes.get(url.pathname);
@@ -107,73 +106,33 @@ export class WsGateway {
         return;
       }
       if (url.searchParams.get('v') !== String(PROTOCOL_VERSION)) {
-        socket.end('HTTP/1.1 400 Bad Request\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+        rejectUpgrade(socket, 400, 'Bad Request');
         return;
       }
       this.wss.handleUpgrade(req, socket, head, (ws) => this.onConnection(ws));
     });
-    this.heartbeat = setInterval(() => {
-      for (const conn of this.conns) {
-        if (!conn.alive) {
-          conn.ws.terminate();
-          continue;
-        }
-        conn.alive = false;
-        if (conn.ws.readyState === WebSocket.OPEN) conn.ws.ping();
-      }
-    }, this.opts.heartbeatIntervalMs);
   }
 
   get connectionCount(): number {
-    return this.conns.size;
+    return this.sockets.clients.size;
   }
 
   close(): void {
-    if (this.heartbeat) clearInterval(this.heartbeat);
-    for (const conn of this.conns) {
-      if (conn.authTimer) clearTimeout(conn.authTimer);
-      conn.ws.close(CLOSE_CODES.SHUTDOWN, 'server shutdown');
-      conn.ws.terminate();
-    }
-    this.conns.clear();
+    this.sockets.close();
     this.byUser.clear();
     this.wss.close();
   }
 
-  // ---------------------------------------------------------------------------
-
   private onConnection(ws: WebSocket): void {
-    const conn: Connection = { ws, user: null, alive: true, authTimer: undefined, replies: new Map() };
-    conn.authTimer = setTimeout(() => {
-      if (!conn.user) ws.close(CLOSE_CODES.AUTH_REQUIRED, 'auth timeout');
-    }, this.opts.authTimeoutMs);
-    this.conns.add(conn);
-
-    ws.on('pong', () => {
-      conn.alive = true;
+    const conn: Connection = { ws, user: null, alive: true, replies: new Map() };
+    this.sockets.track(conn, {
+      message: (env, receivedAt) => this.onMessage(conn, env, receivedAt),
+      close: () => this.onClose(conn),
+      error: (err) => this.opts.onInternalError?.(err, 'MESSAGE'),
     });
-    ws.on('message', (data: RawData, isBinary: boolean) => {
-      const receivedAt = Date.now();
-      conn.alive = true;
-      if (isBinary) {
-        this.sendError(conn, 'BAD_FRAME', '仅支持 UTF-8 JSON 文本帧');
-        return;
-      }
-      try {
-        this.onMessage(conn, rawToString(data), receivedAt);
-      } catch (err) {
-        // 最后一道防线：任何意外异常只影响当前连接，不让进程崩溃。
-        this.opts.onInternalError?.(err, 'MESSAGE');
-        ws.terminate();
-      }
-    });
-    ws.on('close', () => this.onClose(conn));
-    ws.on('error', () => ws.terminate());
   }
 
   private onClose(conn: Connection): void {
-    if (conn.authTimer) clearTimeout(conn.authTimer);
-    this.conns.delete(conn);
     const user = conn.user;
     if (user && this.byUser.get(user.uuid) === conn) {
       this.byUser.delete(user.uuid);
@@ -186,38 +145,30 @@ export class WsGateway {
     }
   }
 
-  private onMessage(conn: Connection, raw: string, receivedAt: number): void {
-    // 关闭握手中的连接（含被新连接顶替的旧连接）不再处理任何在途帧。
-    if (conn.ws.readyState !== WebSocket.OPEN) return;
+  private onMessage(conn: Connection, env: Envelope, receivedAt: number): void {
     if (conn.user && this.byUser.get(conn.user.uuid) !== conn) return;
-
-    let env: Envelope;
-    try {
-      env = parseEnvelope(raw);
-    } catch (err) {
-      if (err instanceof ProtocolError) this.sendError(conn, err.code, err.message);
-      return;
-    }
 
     if (env.reqId) {
       const cached = conn.replies.get(env.reqId);
       if (cached) {
-        this.sendRaw(conn, cached);
+        this.sockets.send(conn, cached);
         return;
       }
     }
 
     let reply: string;
     try {
-      // 所有操作（含 AUTH / TIME_PING）先整帧扫描禁止内容。
-      const forbidden = findForbiddenContent(env.d);
+      // 所有操作（含 AUTH / TIME_PING）先整帧扫描禁止内容。唯一例外：显式开启共享音源后，已认证成员的
+      // STREAM_SHARE_OFFER 改由 stream-share.ts 按字段白名单严格校验；功能关闭时照常在这里拒收。
+      const shareOffer = env.op === C2S.STREAM_SHARE_OFFER && conn.user !== null && !!this.rooms?.streamShare;
+      const forbidden = shareOffer ? null : findForbiddenContent(env.d);
       if (forbidden) {
         throw new ProtocolError('FORBIDDEN_PAYLOAD', `负载包含禁止内容（凭据/音频直链不得上传）: ${forbidden}`);
       }
       if (!conn.user) {
         if (env.op !== C2S.AUTH) {
-          this.sendError(conn, 'NOT_AUTHENTICATED', '请先发送 AUTH', env.reqId);
-          conn.ws.close(CLOSE_CODES.AUTH_REQUIRED, 'auth required');
+          this.sockets.sendError(conn, 'NOT_AUTHENTICATED', '请先发送 AUTH', env.reqId);
+          conn.ws.close(AUTH_REQUIRED, 'auth required');
           return;
         }
         const ok = this.handleAuth(conn, env);
@@ -227,7 +178,7 @@ export class WsGateway {
         const t0 = isObject(env.d) && typeof env.d.t0 === 'number' ? env.d.t0 : null;
         if (t0 === null) throw new ProtocolError('INVALID_PAYLOAD', 'TIME_PING 需要数值 t0');
         // 对时响应不缓存（重放旧 t1/t2 会污染样本）；t2 尽量贴近实际发送时刻。
-        this.sendRaw(conn, encode(S2C.TIME_PONG, { t0, t1: receivedAt, t2: Date.now() }, env.reqId));
+        this.sockets.send(conn, encode(S2C.TIME_PONG, { t0, t1: receivedAt, t2: Date.now() }, env.reqId));
         return;
       } else {
         reply = this.dispatch(conn.user, env);
@@ -238,13 +189,13 @@ export class WsGateway {
       } else {
         // 内部错误不能冒泡到 ws 事件回调（会使进程崩溃），记录后回 INTERNAL，且不缓存以便重试。
         this.opts.onInternalError?.(err, env.op);
-        this.sendRaw(conn, encode(S2C.ERROR, { code: 'INTERNAL', message: '服务器内部错误', op: env.op }, env.reqId));
-        if (!conn.user) conn.ws.close(CLOSE_CODES.AUTH_REQUIRED, 'auth error');
+        this.sockets.send(conn, encode(S2C.ERROR, { code: 'INTERNAL', message: '服务器内部错误', op: env.op }, env.reqId));
+        if (!conn.user) conn.ws.close(AUTH_REQUIRED, 'auth error');
         return;
       }
     }
     if (env.reqId) rememberReply(conn.replies, env.reqId, reply);
-    this.sendRaw(conn, reply);
+    this.sockets.send(conn, reply);
   }
 
   /** 校验令牌并登记连接；成功返回 AUTH_OK 帧，失败已自行回错并关闭（返回 null）。 */
@@ -252,19 +203,18 @@ export class WsGateway {
     const token = isObject(env.d) && typeof env.d.token === 'string' ? env.d.token : '';
     const user = this.opts.sessions.verify(token);
     if (!user) {
-      this.sendError(conn, 'AUTH_FAILED', '令牌无效或已过期', env.reqId);
-      conn.ws.close(CLOSE_CODES.AUTH_REQUIRED, 'auth failed');
+      this.sockets.sendError(conn, 'AUTH_FAILED', '令牌无效或已过期', env.reqId);
+      conn.ws.close(AUTH_REQUIRED, 'auth failed');
       return null;
     }
-    if (conn.authTimer) clearTimeout(conn.authTimer);
-    conn.authTimer = undefined;
+    this.sockets.authenticated(conn);
     conn.user = user;
 
     const previous = this.byUser.get(user.uuid);
     this.byUser.set(user.uuid, conn);
     if (previous && previous !== conn) {
       // 被顶替的旧连接不触发断线宽限（byUser 已指向新连接），其在途帧也会被丢弃。
-      previous.ws.close(CLOSE_CODES.REPLACED, 'replaced by new connection');
+      previous.ws.close(4002, 'replaced by new connection');
     }
 
     // 上线：通知在线好友，并取得在线好友摘要。社交层失败时降级为空列表，握手照常完成
@@ -310,16 +260,12 @@ export class WsGateway {
       case C2S.ROOM_UPDATE_SETTINGS:
         return ack(rooms.updateSettings(user, d));
       case C2S.QUEUE_ADD:
-        if (!this.opts.queueAddLimiter.tryConsume(user.uuid)) {
-          throw new ProtocolError('RATE_LIMITED', '点歌过于频繁');
-        }
-        return ack(rooms.queueAdd(user, d));
       case C2S.QUEUE_ADD_BATCH:
-        // 整批只消耗一次点歌配额；批次上限由 maxQueueLength 约束。
+        // 单首与整批共享配额，每次操作消耗一次。
         if (!this.opts.queueAddLimiter.tryConsume(user.uuid)) {
           throw new ProtocolError('RATE_LIMITED', '点歌过于频繁');
         }
-        return ack(rooms.queueAddBatch(user, d));
+        return ack(env.op === C2S.QUEUE_ADD ? rooms.queueAdd(user, d) : rooms.queueAddBatch(user, d));
       case C2S.QUEUE_REMOVE:
         return ack(rooms.queueRemove(user, d));
       case C2S.QUEUE_PIN:
@@ -338,6 +284,10 @@ export class WsGateway {
         return ack(rooms.setLoop(user, d));
       case C2S.MEMBER_HEALTH_REPORT:
         return ack(rooms.reportHealth(user, d));
+      case C2S.STREAM_SHARE_REQUEST:
+        return ack(rooms.requestStreamShare(user, d));
+      case C2S.STREAM_SHARE_OFFER:
+        return ack(rooms.offerStreamShare(user, d));
       // ---- 社交 ----
       case C2S.FRIEND_LIST:
         return encode(S2C.FRIEND_LIST, social.friendList(user), reqId);
@@ -365,14 +315,6 @@ export class WsGateway {
         throw new ProtocolError('UNKNOWN_OP', `未知操作: ${env.op}`);
     }
   }
-
-  private sendError(conn: Connection, code: ErrorCode, message: string, reqId?: string): void {
-    this.sendRaw(conn, encode(S2C.ERROR, { code, message }, reqId));
-  }
-
-  private sendRaw(conn: Connection, frame: string): void {
-    if (conn.ws.readyState === WebSocket.OPEN) conn.ws.send(frame);
-  }
 }
 
 function rememberReply(cache: Map<string, string>, reqId: string, frame: string): void {
@@ -381,16 +323,4 @@ function rememberReply(cache: Map<string, string>, reqId: string, frame: string)
     const oldest = cache.keys().next().value;
     if (oldest !== undefined) cache.delete(oldest);
   }
-}
-
-function encode(op: string, d: unknown, reqId?: string): string {
-  const env: Envelope = { v: PROTOCOL_VERSION, op, ts: Date.now(), d };
-  if (reqId !== undefined) env.reqId = reqId;
-  return JSON.stringify(env);
-}
-
-function rawToString(data: RawData): string {
-  if (Array.isArray(data)) return Buffer.concat(data).toString('utf8');
-  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8');
-  return data.toString('utf8');
 }

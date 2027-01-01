@@ -55,7 +55,7 @@ flowchart LR
 | `ui` | 房间大厅、音乐房间、极简设置、游戏内 HUD | **Minecraft 主线程（Render/Tick）** | 禁止做任何网络请求、文件 I/O、音频解码 |
 | `room` | 统一 `RoomState` 快照、操作派发、`LocalRoomTransport` / `OnlineRoomTransport` 切换 | 状态由单线程事件循环更新，向 UI 暴露不可变快照（`AtomicReference<RoomSnapshot>`） | 禁止直接操作 `SourceDataLine` 或 `GuiGraphics` |
 | `audio` | 播放状态机（`IDLE → BUFFERING → PLAYING / PAUSED / UNAVAILABLE / ERROR`）、流式拉流解码、精确 Seek、音量与失焦压低、下一首预缓存 | **独立音频线程 + 低优先级 `prefetch` 线程池** | 禁止依赖 MC 主线程；禁止无限创建线程 |
-| `music` | `MusicSourceProvider` 接口及 `NeteaseMusicSource` 实现（扫码登录、搜索、元信息、歌词、歌单链接解析与补全、合法直链解析）；`PersonalFmController` 私人漫游（订阅 `RoomController` 只读快照监听，队列见底经批量点歌自动续歌） | 独立网络 I/O 线程池 | 禁止把 `MUSIC_U` 或直链暴露给 `sync` 模块 |
+| `music` | `MusicSourceProvider` 接口及 `NeteaseMusicSource` 实现（扫码登录、搜索、元信息、歌词、歌单链接解析与补全、合法直链解析）；`PersonalFmController` 私人漫游（订阅 `RoomController` 只读快照监听，队列见底经批量点歌自动续歌） | 独立网络 I/O 线程池 | 禁止把 `MUSIC_U` 暴露给 `sync` 模块；直链默认同样禁止，唯一出口是 `MusicSourceProvider.shareable`（ADR-002 例外，收发由 `room` 的 `StreamShareController` 负责） |
 | `sync` | Mojang 握手鉴权、WebSocket 长连接、断线指数退避重连、NTP 时钟偏移采样、偏差计算 | 独立网络 I/O 线程 | 禁止在断线时阻塞或破坏本地私人房间播放 |
 | `cache` | 音频文件缓存（完整写入原子 rename + 容量上限 LRU 清理）、封面纹理 LRU 缓存 | 后台 I/O 线程（纹理上传在渲染线程） | 禁止把截断/损坏的流写入正式缓存 |
 | `bridge` | `yuisync:bridge` 协议编解码与安全校验（`ServerBridgeProtocol`）、本服会话临时同步服地址状态机（`ServerBridgeState`）；Mod 侧 `ServerBridgeNetworking` 注册双向 payload 并驱动连接 / 一键进房 | 纯逻辑；payload 处理在 MC 主线程，连接与入房异步执行 | 禁止把服务器推送地址写入 `yuisync.json`；禁止信任未经校验的地址（仅 `https://` 或本地 `http://127.0.0.1` / `localhost`） |
@@ -172,5 +172,6 @@ interface RoomMember {
   playbackHealth: 'READY' | 'BUFFERING' | 'UNAVAILABLE_VIP' | 'UNAVAILABLE_COPYRIGHT' | 'ERROR';
   joinedAtMs: number;
   isAdmin?: boolean;              // 官方频道管理员
+  sharedStream?: boolean;         // 正通过同房共享音源播放（默认关闭，见 PROTOCOL §4.8）
 }
 ```

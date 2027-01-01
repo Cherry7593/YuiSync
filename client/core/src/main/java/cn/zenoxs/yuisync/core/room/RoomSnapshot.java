@@ -16,22 +16,41 @@ import java.util.List;
  * @param isOfficial        服务器常驻官方频道（服务端 {@code isOfficial}）
  * @param maxQueuePerMember 房间层面公示的每人待播上限，0 表示不限（房主 / 官方频道管理员豁免）
  * @param voteSkip          当前曲目的投票切歌进度，null 表示没有进行中的投票
+ * @param streamShare       本房间支持同房成员共享音源（同步服显式开启且为非公开房；私人 / 公开 / 官方房恒为 false）
  */
 public record RoomSnapshot(String roomId, String roomCode, String name, boolean local, String hostUuid,
                            List<RoomMember> members, List<QueueItem> queue, long queueVersion,
                            PlaybackTimeline timeline, String visibility, RoomPermissions permissions,
-                           boolean isOfficial, int maxQueuePerMember, VoteSkipState voteSkip) {
+                           boolean isOfficial, int maxQueuePerMember, VoteSkipState voteSkip, boolean streamShare) {
 
     public static final String PRIVATE = "PRIVATE";
     public static final String FRIENDS = "FRIENDS";
     public static final String PUBLIC = "PUBLIC";
 
     public RoomSnapshot {
-        members = List.copyOf(members);
         queue = List.copyOf(queue);
         if (visibility == null) visibility = local ? PRIVATE : FRIENDS;
         if (permissions == null) permissions = RoomPermissions.DEFAULT;
         maxQueuePerMember = Math.max(0, maxQueuePerMember);
+        // 客户端自行兜底：即便服务端误报，公开房与官方频道也绝不启用。
+        streamShare = streamShare && !local && !isOfficial && !PUBLIC.equals(visibility);
+        members = streamShare ? List.copyOf(members) : withoutShared(members);
+    }
+
+    /** 共享标记只对当前曲目有效：换歌或房间不再支持共享后立即去掉，等成员重新上报。 */
+    private static List<RoomMember> withoutShared(List<RoomMember> members) {
+        if (members.stream().noneMatch(RoomMember::sharedStream)) return List.copyOf(members); // 已不可变时不复制
+        return members.stream().map(m -> m.sharedStream() ? new RoomMember(m.uuid(), m.username(), m.host(),
+                m.playbackHealth(), m.presence(), m.joinedAtMs(), m.isAdmin(), false) : m).toList();
+    }
+
+    /** 兼容构造：不支持共享音源。 */
+    public RoomSnapshot(String roomId, String roomCode, String name, boolean local, String hostUuid,
+                        List<RoomMember> members, List<QueueItem> queue, long queueVersion, PlaybackTimeline timeline,
+                        String visibility, RoomPermissions permissions, boolean isOfficial, int maxQueuePerMember,
+                        VoteSkipState voteSkip) {
+        this(roomId, roomCode, name, local, hostUuid, members, queue, queueVersion, timeline, visibility, permissions,
+                isOfficial, maxQueuePerMember, voteSkip, false);
     }
 
     /** 兼容构造：非官方频道、不限每人待播、无投票。 */
@@ -52,41 +71,44 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
     public RoomSnapshot withTimeline(PlaybackTimeline t) {
         VoteSkipState v = voteSkip;
         if (v != null && (t == null || t.currentItem() == null || !v.isFor(t.currentItem().itemId()))) v = null;
-        return new RoomSnapshot(roomId, roomCode, name, local, hostUuid, members, queue, queueVersion, t, visibility,
-                permissions, isOfficial, maxQueuePerMember, v);
+        String before = timeline == null || timeline.currentItem() == null ? null : timeline.currentItem().itemId();
+        String after = t == null || t.currentItem() == null ? null : t.currentItem().itemId();
+        List<RoomMember> m = java.util.Objects.equals(before, after) ? members : withoutShared(members);
+        return new RoomSnapshot(roomId, roomCode, name, local, hostUuid, m, queue, queueVersion, t, visibility,
+                permissions, isOfficial, maxQueuePerMember, v, streamShare);
     }
 
     public RoomSnapshot withQueue(List<QueueItem> q, long version) {
         return new RoomSnapshot(roomId, roomCode, name, local, hostUuid, members, q, version, timeline, visibility,
-                permissions, isOfficial, maxQueuePerMember, voteSkip);
+                permissions, isOfficial, maxQueuePerMember, voteSkip, streamShare);
     }
 
     public RoomSnapshot withMembers(List<RoomMember> m, String host) {
         return new RoomSnapshot(roomId, roomCode, name, local, host, m, queue, queueVersion, timeline, visibility,
-                permissions, isOfficial, maxQueuePerMember, voteSkip);
+                permissions, isOfficial, maxQueuePerMember, voteSkip, streamShare);
     }
 
     public RoomSnapshot withName(String n) {
         return new RoomSnapshot(roomId, roomCode, n, local, hostUuid, members, queue, queueVersion, timeline, visibility,
-                permissions, isOfficial, maxQueuePerMember, voteSkip);
+                permissions, isOfficial, maxQueuePerMember, voteSkip, streamShare);
     }
 
     /** 房间设置更新（null 项保持不变）。 */
     public RoomSnapshot withSettings(String n, String v, RoomPermissions p) {
-        return withSettings(n, v, p, null);
+        return withSettings(n, v, p, null, null);
     }
 
-    /** 房间设置更新（null 项保持不变；{@code maxQueue} 对应 {@code ROOM_SETTINGS_UPDATED.maxQueuePerMember}）。 */
-    public RoomSnapshot withSettings(String n, String v, RoomPermissions p, Integer maxQueue) {
+    /** 房间设置更新（null 项保持不变；后两项对应 {@code ROOM_SETTINGS_UPDATED} 的 maxQueuePerMember / streamShare）。 */
+    public RoomSnapshot withSettings(String n, String v, RoomPermissions p, Integer maxQueue, Boolean share) {
         return new RoomSnapshot(roomId, roomCode, n == null ? name : n, local, hostUuid, members, queue, queueVersion,
                 timeline, v == null ? visibility : v, p == null ? permissions : p, isOfficial,
-                maxQueue == null ? maxQueuePerMember : maxQueue, voteSkip);
+                maxQueue == null ? maxQueuePerMember : maxQueue, voteSkip, share == null ? streamShare : share);
     }
 
     /** 替换投票切歌进度（null = 没有进行中的投票）。 */
     public RoomSnapshot withVoteSkip(VoteSkipState v) {
         return new RoomSnapshot(roomId, roomCode, name, local, hostUuid, members, queue, queueVersion, timeline,
-                visibility, permissions, isOfficial, maxQueuePerMember, v);
+                visibility, permissions, isOfficial, maxQueuePerMember, v, streamShare);
     }
 
     public QueueItem currentItem() {
@@ -114,22 +136,22 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
         return m != null && m.isAdmin();
     }
 
-    /** 可直接控播（播放 / 暂停 / Seek / 切歌 / 删除任意待播）：官方频道按管理员、其余房间按房主判断，并读取成员控播开关。 */
-    public boolean canControl(String uuid) {
-        if (local) return true;
-        return (isOfficial ? isAdmin(uuid) : isHost(uuid)) || permissions.membersCanControl();
+    /** 管理角色：私人房间本人、普通房间房主、官方频道管理员。 */
+    public boolean canManage(String uuid) {
+        return local || (isOfficial ? isAdmin(uuid) : isHost(uuid));
     }
 
-    /** 可操作单曲循环与置顶：房主 / 官方频道管理员，不随成员控播开关放开。 */
+    /** 官方频道只认管理员；成员控播开关只适用于普通房间。 */
+    public boolean canControl(String uuid) {
+        return (!isOfficial && permissions.membersCanControl()) || canManage(uuid);
+    }
+
     public boolean canLoopAndPin(String uuid) {
-        if (local) return true;
-        return isOfficial ? isAdmin(uuid) : isHost(uuid);
+        return canManage(uuid);
     }
 
     public boolean canAddQueue(String uuid) {
-        if (local) return true;
-        if (isOfficial) return isAdmin(uuid) || permissions.membersCanAddQueue();
-        return isHost(uuid) || permissions.membersCanAddQueue();
+        return permissions.membersCanAddQueue() || canManage(uuid);
     }
 
     /** 可移除队列项：有控播权者，或点歌人本人（兜底歌单曲目只有控播者可删）。 */
@@ -141,9 +163,7 @@ public record RoomSnapshot(String roomId, String roomCode, String name, boolean 
 
     /** 该成员实际受到的每人待播上限：私人房间、房主与官方频道管理员豁免，0 表示不限。 */
     public int queueLimitFor(String uuid) {
-        if (local) return 0;
-        if (isOfficial ? isAdmin(uuid) : isHost(uuid)) return 0;
-        return maxQueuePerMember;
+        return canManage(uuid) ? 0 : maxQueuePerMember;
     }
 
 }

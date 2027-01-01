@@ -1,6 +1,11 @@
 package cn.zenoxs.yuisync.core.netease;
 
 import cn.zenoxs.yuisync.core.Messages;
+import cn.zenoxs.yuisync.core.audio.AudioEngine;
+import cn.zenoxs.yuisync.core.audio.MemoryPcmSource;
+import cn.zenoxs.yuisync.core.audio.MockAudioOutput;
+import cn.zenoxs.yuisync.core.room.RoomController;
+import cn.zenoxs.yuisync.core.sync.TimeSource;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
 import cn.zenoxs.yuisync.core.model.PlaybackTimeline;
 import cn.zenoxs.yuisync.core.model.QueueItem;
@@ -18,6 +23,7 @@ import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -75,8 +81,8 @@ class PersonalFmControllerTest {
         RuntimeException skipError;
 
         @Override
-        public CompletableFuture<BatchAddResult> addTracks(String roomId, List<TrackRef> tracks) {
-            targetRooms.add(roomId);
+        public CompletableFuture<BatchAddResult> addTracks(RoomSnapshot origin, List<TrackRef> tracks) {
+            targetRooms.add(origin.roomId());
             if (addError != null) return CompletableFuture.failedFuture(addError);
             added.add(tracks.stream().map(TrackRef::trackId).toList());
             return CompletableFuture.completedFuture(new BatchAddResult(tracks.size(), 0));
@@ -222,6 +228,32 @@ class PersonalFmControllerTest {
         fm.start(snap("r1", true, null), SELF);
         assertEquals(0, fm.consecutiveFailures());
         assertFalse(fm.loading());
+    }
+
+    @Test
+    void localRefillCannotCrossLeaveBeforeNotificationIsConsumed() throws Exception {
+        var pcm = MemoryPcmSource.playable();
+        try (var engine = new AudioEngine(pcm, new MockAudioOutput());
+             var rooms = new RoomController(TimeSource.monotonic(), engine, pcm, "Alice", 3000, notices::add)) {
+            Deque<Runnable> background = new ArrayDeque<>();
+            var controller = new PersonalFmController(source, PersonalFmController.RoomOps.forRooms(rooms),
+                    background::add, notices::add, () -> now[0]);
+            source.then(1, 2);
+            assertTrue(controller.start(rooms.snapshot(), SELF));
+            rooms.addSnapshotListener(s -> {
+                // 适配层已重置，但漫游还没消费离房通知；在这个间隙让后台请求返回。
+                if (s == null) background.remove().run();
+                controller.onRoomSnapshot(s, SELF);
+            });
+            rooms.leaveRoom().get(2, TimeUnit.SECONDS);
+            assertEquals(1, source.fetches);
+            assertFalse(controller.active());
+            assertEquals(rooms.snapshot(), rooms.activeTransport().snapshot());
+            rooms.queueAdd(track(3).ref()).join();
+            var actual = rooms.activeTransport().snapshot();
+            assertEquals("3", actual.currentItem().track().trackId());
+            assertTrue(actual.queue().isEmpty());
+        }
     }
 
     @Test

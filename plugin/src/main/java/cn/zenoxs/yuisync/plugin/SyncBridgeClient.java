@@ -20,7 +20,6 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
@@ -30,6 +29,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+
+import static cn.zenoxs.yuisync.plugin.TrackText.obj;
+import static cn.zenoxs.yuisync.plugin.TrackText.str;
 
 /**
  * YuiSync 同步服桥接客户端（对接 {@code server/src/bridge}）。
@@ -87,17 +89,13 @@ public final class SyncBridgeClient implements AutoCloseable {
     private int failures;
     private ScheduledFuture<?> reconnectTask;
     private ScheduledFuture<?> watchdogTask;
-    /** 已播报（或快照时已在播）的官方频道曲目键 {@code source:trackId}。 */
-    private String lastTrackKey;
     private HttpClient http;
     private ScheduledThreadPoolExecutor executor;
 
-    // ---- 以下字段供无锁读取（仅在持有 lock 时写入） ----
-    private volatile boolean closed;
-    private volatile boolean connected;
-    private volatile JsonObject channel;
-    private volatile ConcurrentHashMap<String, JsonObject> listening = new ConcurrentHashMap<>();
-    private volatile long lastInboundNanos;
+    private long lastInboundNanos;
+
+    /** null 唯一表示未就绪；重连快照与断线清空通过一次引用替换发布。 */
+    private volatile BridgeSnapshot snapshot;
 
     /**
      * @param base      同步服 HTTP 基址，如 {@code http://127.0.0.1:8787}（可带路径前缀，不带结尾斜杠亦可）
@@ -184,7 +182,6 @@ public final class SyncBridgeClient implements AutoCloseable {
             if (closedLocked) return;
             closedLocked = true;
             onConnected = null;
-            closed = true;
             generation++;
             ws = socket;
             socket = null;
@@ -192,7 +189,7 @@ public final class SyncBridgeClient implements AutoCloseable {
             cancel(watchdogTask);
             reconnectTask = null;
             watchdogTask = null;
-            resetCachesLocked();
+            snapshot = null;
             h = http;
             http = null;
             ex = executor;
@@ -239,7 +236,7 @@ public final class SyncBridgeClient implements AutoCloseable {
 
     /** 已认证且已收到快照的连接存活中。 */
     public boolean connected() {
-        return connected && !closed;
+        return snapshot != null;
     }
 
     /**
@@ -247,15 +244,14 @@ public final class SyncBridgeClient implements AutoCloseable {
      * 频道未启用时为 {@code enabled: false} 的完整对象；未连接 / 未同步时返回 null。
      */
     public JsonObject channel() {
-        JsonObject c = channel;
-        return c == null ? null : c.deepCopy();
+        BridgeSnapshot current = snapshot;
+        return current == null ? null : current.channel();
     }
 
     /** 玩家此刻「正在听」视图（PlayerListeningView）；不在任何房间、断线宽限中或缓存为空时返回 null。 */
     public JsonObject listening(UUID uuid) {
-        if (uuid == null) return null;
-        JsonObject v = listening.get(uuidKey(uuid));
-        return v == null ? null : v.deepCopy();
+        BridgeSnapshot current = snapshot;
+        return current == null || uuid == null ? null : current.listening(uuid);
     }
 
     // =========================================================================
@@ -409,8 +405,8 @@ public final class SyncBridgeClient implements AutoCloseable {
             generation++;
             old = socket;
             socket = null;
-            wasConnected = connected;
-            resetCachesLocked();
+            wasConnected = snapshot != null;
+            snapshot = null;
             attempt = ++failures;
             delay = backoffMs(attempt);
             try {
@@ -439,13 +435,13 @@ public final class SyncBridgeClient implements AutoCloseable {
     private void watchdog() {
         WebSocket ws;
         long gen;
+        long idleMs;
         synchronized (lock) {
-            if (closedLocked) return;
+            if (closedLocked || socket == null) return;
             ws = socket;
             gen = generation;
+            idleMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastInboundNanos);
         }
-        if (ws == null) return;
-        long idleMs = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - lastInboundNanos);
         if (idleMs > pingIntervalMs * 3) {
             onDisconnect(gen, "心跳超时");
             return;
@@ -455,10 +451,6 @@ public final class SyncBridgeClient implements AutoCloseable {
         } catch (RuntimeException ignored) {
             // 输出端已关闭或上一次 ping 未完成：交给 onClose / 超时处理。
         }
-    }
-
-    private void touch() {
-        lastInboundNanos = System.nanoTime();
     }
 
     // =========================================================================
@@ -479,14 +471,18 @@ public final class SyncBridgeClient implements AutoCloseable {
             if (closedLocked || gen != generation) return;
             switch (op) {
                 case "BRIDGE_SNAPSHOT" -> {
-                    if (!connected) ready = onConnected;
-                    applySnapshotLocked(d);
+                    if (snapshot == null) {
+                        ready = onConnected;
+                        LOG.info("已连接 YuiSync 同步服桥接");
+                    }
+                    snapshot = new BridgeSnapshot(d);
+                    failures = 0;
                 }
                 case "BRIDGE_CHANNEL_TRACK" -> {
-                    if (connected) announce = applyChannelLocked(d);
+                    if (snapshot != null) announce = snapshot.updateChannel(d);
                 }
                 case "BRIDGE_PLAYER_LISTENING" -> {
-                    if (connected) applyListeningLocked(d);
+                    if (snapshot != null) snapshot.updatePlayers(d);
                 }
                 case "ERROR" -> LOG.warning("YuiSync 同步服桥接错误: " + str(d, "code") + " " + str(d, "message"));
                 default -> LOG.fine("忽略未知桥接操作: " + op);
@@ -508,67 +504,17 @@ public final class SyncBridgeClient implements AutoCloseable {
         }
     }
 
-    private void applySnapshotLocked(JsonObject d) {
-        JsonObject ch = obj(d, "officialChannel");
-        ConcurrentHashMap<String, JsonObject> map = new ConcurrentHashMap<>();
-        JsonElement players = d.get("listeningPlayers");
-        if (players != null && players.isJsonArray()) {
-            for (JsonElement e : players.getAsJsonArray()) {
-                if (!e.isJsonObject()) continue;
-                String uuid = str(e.getAsJsonObject(), "uuid");
-                if (uuid != null) map.put(uuid.toLowerCase(Locale.ROOT), e.getAsJsonObject());
-            }
-        }
-        listening = map;
-        channel = ch;
-        // 快照本身不播报：以快照里的当前曲目初始化去重键。
-        lastTrackKey = trackKey(ch);
-        boolean first = !connected;
-        connected = true;
-        failures = 0;
-        if (first) LOG.info("已连接 YuiSync 同步服桥接");
-    }
-
-    /** 更新频道缓存；仅在 PLAYING 且曲目与上次播报不同时返回要播报的视图（深拷贝）。 */
-    private JsonObject applyChannelLocked(JsonObject d) {
-        channel = d;
-        String key = trackKey(d);
-        if (key == null) {
-            lastTrackKey = null;
-            return null;
-        }
-        if (!"PLAYING".equals(str(d, "status")) || key.equals(lastTrackKey)) return null;
-        lastTrackKey = key;
-        return d.deepCopy();
-    }
-
-    private void applyListeningLocked(JsonObject d) {
-        JsonElement updates = d.get("updates");
-        if (updates == null || !updates.isJsonArray()) return;
-        ConcurrentHashMap<String, JsonObject> map = listening;
-        for (JsonElement e : updates.getAsJsonArray()) {
-            if (!e.isJsonObject()) continue;
-            JsonObject u = e.getAsJsonObject();
-            String uuid = str(u, "uuid");
-            if (uuid == null) continue;
-            JsonObject view = obj(u, "listening");
-            String key = uuid.toLowerCase(Locale.ROOT);
-            if (view == null) map.remove(key);
-            else map.put(key, view);
-        }
-    }
-
-    private void resetCachesLocked() {
-        connected = false;
-        channel = null;
-        listening = new ConcurrentHashMap<>();
-        lastTrackKey = null;
-    }
-
     private final class Conn implements WebSocket.Listener {
         private final long gen;
-        private final StringBuilder buf = new StringBuilder();
-        private boolean overflow;
+        private StringBuilder fragments;
+
+        private boolean touch(WebSocket ws) {
+            synchronized (lock) {
+                if (gen != generation || ws != socket) return false;
+                lastInboundNanos = System.nanoTime();
+                return true;
+            }
+        }
 
         Conn(long gen) {
             this.gen = gen;
@@ -576,11 +522,13 @@ public final class SyncBridgeClient implements AutoCloseable {
 
         @Override
         public void onOpen(WebSocket ws) {
-            touch();
             boolean current;
             synchronized (lock) {
                 current = !closedLocked && gen == generation;
-                if (current) socket = ws;
+                if (current) {
+                    socket = ws;
+                    lastInboundNanos = System.nanoTime();
+                }
             }
             if (!current) {
                 ws.abort();
@@ -591,24 +539,23 @@ public final class SyncBridgeClient implements AutoCloseable {
 
         @Override
         public CompletionStage<?> onText(WebSocket ws, CharSequence data, boolean last) {
-            touch();
-            if (!overflow) {
-                if (buf.length() + data.length() > MAX_MESSAGE_CHARS) {
-                    overflow = true;
-                    buf.setLength(0);
-                } else {
-                    buf.append(data);
-                }
+            if (!touch(ws)) return null;
+            int length = fragments == null ? 0 : fragments.length();
+            if (data.length() > MAX_MESSAGE_CHARS - length) {
+                fragments = null;
+                onDisconnect(gen, "收到超大消息");
+                return null;
             }
-            if (last) {
-                if (overflow) {
-                    overflow = false;
-                    onDisconnect(gen, "收到超大消息");
-                    return null;
+            if (last && fragments == null) {
+                onMessage(gen, data.toString());
+            } else {
+                if (fragments == null) fragments = new StringBuilder();
+                fragments.append(data);
+                if (last) {
+                    String text = fragments.toString();
+                    fragments = null;
+                    onMessage(gen, text);
                 }
-                String text = buf.toString();
-                buf.setLength(0);
-                onMessage(gen, text);
             }
             ws.request(1);
             return null;
@@ -616,22 +563,19 @@ public final class SyncBridgeClient implements AutoCloseable {
 
         @Override
         public CompletionStage<?> onBinary(WebSocket ws, ByteBuffer data, boolean last) {
-            touch();
-            ws.request(1);
+            if (touch(ws)) ws.request(1);
             return null;
         }
 
         @Override
         public CompletionStage<?> onPing(WebSocket ws, ByteBuffer message) {
-            touch();
-            ws.request(1);
+            if (touch(ws)) ws.request(1);
             return null;
         }
 
         @Override
         public CompletionStage<?> onPong(WebSocket ws, ByteBuffer message) {
-            touch();
-            ws.request(1);
+            if (touch(ws)) ws.request(1);
             return null;
         }
 
@@ -676,10 +620,6 @@ public final class SyncBridgeClient implements AutoCloseable {
         }
     }
 
-    static String uuidKey(UUID uuid) {
-        return uuid.toString().replace("-", "").toLowerCase(Locale.ROOT);
-    }
-
     private static String sanitizeActor(String actorName) {
         if (actorName == null) return null;
         String s = actorName.replaceAll("[\\u0000-\\u001f\\u007f]", "").trim();
@@ -692,15 +632,6 @@ public final class SyncBridgeClient implements AutoCloseable {
         return s;
     }
 
-    private static String trackKey(JsonObject view) {
-        JsonObject track = obj(view, "currentTrack");
-        if (track == null) return null;
-        String id = str(track, "trackId");
-        if (id == null) return null;
-        String source = str(track, "source");
-        return (source == null ? "" : source) + ":" + id;
-    }
-
     private static JsonObject parseObject(String text) {
         if (text == null || text.isEmpty()) return null;
         try {
@@ -709,18 +640,6 @@ public final class SyncBridgeClient implements AutoCloseable {
         } catch (JsonParseException | IllegalStateException e) {
             return null;
         }
-    }
-
-    private static String str(JsonObject o, String key) {
-        if (o == null) return null;
-        JsonElement e = o.get(key);
-        return e != null && e.isJsonPrimitive() && e.getAsJsonPrimitive().isString() ? e.getAsString() : null;
-    }
-
-    private static JsonObject obj(JsonObject o, String key) {
-        if (o == null) return null;
-        JsonElement e = o.get(key);
-        return e != null && e.isJsonObject() ? e.getAsJsonObject() : null;
     }
 
     private static void cancel(ScheduledFuture<?> f) {

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { RateLimiter } from '../src/util/rate-limiter.js';
 import { ChallengeStore } from '../src/auth/challenges.js';
 import { createMojangVerifier, devUuid, UpstreamUnavailableError, type FetchLike } from '../src/auth/mojang.js';
 import { FakeMojang, postJson, startServer, TestClient, type Started } from './helpers.js';
@@ -154,6 +155,18 @@ describe('MojangVerifier 单元（注入 mock fetcher）', () => {
 });
 
 describe('ChallengeStore', () => {
+  test('只清理过期前缀，保留未到期的挑战', () => {
+    let now = 0;
+    const store = new ChallengeStore(100, () => now);
+    store.issue('First');
+    now = 1;
+    const second = store.issue('Second');
+    now = 100;
+    store.issue('Third');
+    assert.equal(store.size, 2);
+    assert.equal(store.consume(second.challengeId), second);
+  });
+
   test('过期挑战失效、一次性消费', () => {
     let now = 1_000_000;
     const store = new ChallengeStore(60_000, () => now);
@@ -189,6 +202,23 @@ describe('dev-auth 模式', () => {
 });
 
 describe('基础限流', () => {
+  test('越过清理窗口时不重置活跃桶，保留按时间补充的部分额度', () => {
+    let now = 0;
+    const limiter = new RateLimiter(2, 100, () => now);
+    for (let i = 0; i < 10_001; i++) assert.ok(limiter.tryConsume(String(i)));
+    now = 80;
+    assert.ok(limiter.tryConsume('active'));
+    assert.ok(limiter.tryConsume('active'));
+    now = 100;
+    assert.equal(limiter.tryConsume('active'), false);
+    assert.ok(limiter.tryConsume('0'));
+    assert.ok(limiter.tryConsume('0'));
+    assert.equal(limiter.tryConsume('0'), false);
+    now = 130;
+    assert.ok(limiter.tryConsume('active'));
+    assert.equal(limiter.tryConsume('active'), false);
+  });
+
   test('认证按 IP 限流、点歌按用户限流', async () => {
     const s = await startServer({ rateLimit: { authPerMinute: 4, roomCreatePerMinute: 10, queueAddPerMinute: 2, friendRequestPerMinute: 10, inviteSendPerMinute: 10 } });
     try {

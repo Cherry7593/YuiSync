@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
+import { RoomManager } from '../src/room/room-manager.js';
 import { IdlePlaylist } from '../src/room/idle-playlist.js';
 import { channelConfig, sleep, startServer, TestClient, testTrack, type Frame, type Started } from './helpers.js';
 
@@ -7,6 +8,32 @@ const isVoteUpdate = (f: Frame) => f.op === 'ROOM_VOTE_SKIP_UPDATE';
 const isVoteCleared = (f: Frame) => f.op === 'ROOM_VOTE_SKIP_UPDATE' && f.d.voteSkip === null;
 const timelineTo = (trackId: string) => (f: Frame) =>
   f.op === 'ROOM_TIMELINE_UPDATE' && f.d.timeline.currentItem?.track.trackId === trackId;
+
+test('定时器滞后：过期票不进快照、不与新票合并、不因离线降阈值而通过', (t) => {
+  let now = 0;
+  const rooms = new RoomManager({
+    now: () => now, voteSkipWindowMs: 30_000, maxQueueLength: 10, maxRoomMembers: 10,
+    reconnectGraceMs: 30_000, emptyRoomGraceMs: 60_000, blockedWords: [],
+  }, () => () => {});
+  t.after(() => rooms.close());
+  const host = { uuid: 'a', username: 'Alice' };
+  const guest = { uuid: 'b', username: 'Bob' };
+  const { roomId } = rooms.createRoom(host, {});
+  rooms.joinRoom(guest, { roomId });
+  rooms.joinRoom({ uuid: 'c', username: 'Cat' }, { roomId });
+  rooms.queueAdd(host, { track: testTrack() });
+  const room = rooms.getRoom(roomId)!;
+  const initial = room.timeline;
+  assert.equal(rooms.voteSkip(host, {}).count, 1);
+  now = 30_000;
+  assert.equal(rooms.resumeRoom(guest, { roomId }).voteSkip, null);
+  assert.equal(rooms.voteSkip(guest, {}).count, 1);
+  assert.deepEqual(room.voteSkipView()?.voters, ['b']);
+  now = 60_000;
+  rooms.onDisconnect('c');
+  assert.equal(room.voteSkip, null);
+  assert.equal(room.timeline, initial);
+});
 
 interface Party {
   roomId: string;

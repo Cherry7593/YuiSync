@@ -66,6 +66,7 @@ Mod 内嵌（Jar-in-Jar）：`yuisync-core`、`fr.delthas:javamp3:1.0.1`（MIT�
 - 凭据只存本机 `config/yuisync-netease.secret`（POSIX `0600`，原子写），绝不写日志、绝不发同步服；`toString` 一律隐藏值。
 - 每次打开曲目都先用本机登录态（未登录为游客）解析地址：`freeTrialInfo != null`（试听片段）、空地址 → `UNAVAILABLE_VIP`；无版权 → `UNAVAILABLE_COPYRIGHT`。
   本地静音、房间进度照走、上报 `MEMBER_HEALTH_REPORT`，同一首只提示一次、不反复重试；切到可播歌曲自动恢复。
+- 自建同步服显式开启同房共享音源（默认关闭，仅非公开房）时，缺 VIP 的成员可用同房成员提供的限时直链收听当前曲目；直链与音频都不落盘、不写日志，拉流不带 Cookie、不跟随重定向（`docs/PROTOCOL.md` §4.8）。
 - 只请求 MP3（`level=exhigh`, `encodeType=mp3`）；返回其他容器（如 FLAC）时明确报「暂不支持的音频格式」，状态 ERROR（「歌曲加载失败，等待下一首」）。
 - 发给同步服的 `TrackRef` 只含 ID 与展示元数据；歌名 / 歌手名中的链接被剔除，封面只保留 https 图片地址。
 

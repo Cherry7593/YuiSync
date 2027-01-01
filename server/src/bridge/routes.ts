@@ -1,9 +1,9 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { findForbiddenContent, isObject, ProtocolError } from '../protocol.js';
+import { findForbiddenContent, isObject, ProtocolError, trackView } from '../protocol.js';
 import { IdleError, type IdleService } from '../room/idle-service.js';
 import type { OfficialControlAction, RoomManager } from '../room/room-manager.js';
 import { bearerToken, type BridgeAuth } from './auth.js';
-import { bridgeStatus, roomView, trackView } from './views.js';
+import { bridgeStatus, roomView } from './views.js';
 
 export interface BridgeRouteDeps {
   auth: BridgeAuth;

@@ -1,8 +1,10 @@
 package cn.zenoxs.yuisync.core.room;
 
 import cn.zenoxs.yuisync.core.Messages;
+import cn.zenoxs.yuisync.core.audio.ShareableStream;
 import cn.zenoxs.yuisync.core.model.PlaybackHealth;
 import cn.zenoxs.yuisync.core.model.PlaybackStatus;
+import cn.zenoxs.yuisync.core.model.QueueItem;
 import cn.zenoxs.yuisync.core.model.TrackRef;
 import cn.zenoxs.yuisync.core.sync.SyncException;
 
@@ -94,9 +96,36 @@ public interface RoomTransport {
     /** 仅针对给定快照的当前曲目上报；私人房间返回本机实际执行的动作。 */
     HealthAction reportHealth(RoomSnapshot snapshot, PlaybackHealth health);
 
-    /** 本地私人房间 → 在线房间无缝升级时携带的当前曲目 / 进度 / 队列 / 单曲循环。 */
+    /** @param sharedStream 正通过同房成员共享音源播放（只对在线房间有意义） */
+    default HealthAction reportHealth(RoomSnapshot snapshot, PlaybackHealth health, boolean sharedStream) {
+        return reportHealth(snapshot, health);
+    }
+
+    /**
+     * 请求当前曲目的同房共享音源；直链随后经推送到达。
+     *
+     * @param staleShareId 已失效的直链编号，首次请求为 null
+     * @return true 表示已有直链或正在询问同房成员，false 表示暂时无人可提供
+     */
+    default CompletableFuture<Boolean> requestStreamShare(String roomId, String itemId, String staleShareId) {
+        return CompletableFuture.completedFuture(false);
+    }
+
+    /** 应同步服询问提供当前曲目的限时直链；失败静默（服务端会改问其他成员）。 */
+    default void offerStreamShare(String roomId, String itemId, ShareableStream stream) {
+    }
+
+    /** 本地与在线房间双向迁移时携带的当前曲目 / 进度 / 队列 / 单曲循环。 */
     record InitialState(TrackRef currentTrack, long positionMs, PlaybackStatus status, List<TrackRef> queue,
                         boolean singleLoop) {
+        static InitialState from(RoomSnapshot snapshot, double serverNowMs) {
+            if (snapshot == null || (snapshot.currentItem() == null && snapshot.queue().isEmpty())) return null;
+            var timeline = snapshot.timeline();
+            TrackRef track = snapshot.currentItem() == null ? null : snapshot.currentItem().track();
+            return new InitialState(track, (long) timeline.positionAt(serverNowMs), timeline.status(),
+                    snapshot.queue().stream().map(QueueItem::track).toList(), timeline.singleLoop());
+        }
+
         public InitialState {
             queue = queue == null ? List.of() : List.copyOf(queue);
         }
